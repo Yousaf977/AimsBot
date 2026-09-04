@@ -1,0 +1,1078 @@
+const { STAGES, loadOrCreate, save, logMessage } = require('./state');
+const messages = require('./messages');
+const { normalizePakistaniPhone, isValidPakistaniPhone } = require('../utils/phone');
+const { containsProfanity } = require('../utils/profanity');
+const { isValidEmail, cleanEmailCandidate } = require('../utils/validators');
+const {
+  nextInterviewDate,
+  nextInterviewDayAfter,
+  formatInterviewDate,
+  formatSheetDateTime,
+  resolveRequestedWeekday,
+} = require('../utils/dates');
+const llm = require('../services/llm');
+const { getKnowledge } = require('../services/companyInfo');
+const whatsapp = require('../services/whatsapp');
+const metaMessaging = require('../services/metaMessaging');
+const googleDrive = require('../services/googleDrive');
+const googleSheets = require('../services/googleSheets');
+const leadsService = require('../services/leads');
+const learning = require('../services/learning');
+const mediaStore = require('../services/mediaStore');
+const audioTranscode = require('../services/audioTranscode');
+
+const MENU_TRIGGERS = new Set(['menu', 'hi', 'hello', 'hey', 'start', 'salam', 'assalamualaikum', 'assalam o alaikum']);
+
+// A real bug found live: MENU_TRIGGERS.has(key) alone requires an EXACT
+// match, so extremely common real variations - "Hi!", "hii!!", "hi 👋",
+// "menu." - never matched at all and fell through to the free-form LLM
+// answerer instead, where the small-talk handling (see llm.js
+// buildSystemPrompt) then replied with a brief acknowledgment INSTEAD of
+// ever showing the actual menu - a real regression, since the OLD fallback
+// (NOT_RELEVANT -> sorryCannotAnswer + currentMenuText) at least always
+// included the real menu. Stripping leading/trailing non-letter characters
+// (punctuation, emoji, extra whitespace) before checking fixes this while
+// leaving internal spaces intact for multi-word triggers like
+// "assalam o alaikum".
+function isMenuTrigger(text) {
+  const key = normalizedText(text).replace(/^[^a-z]+|[^a-z]+$/gu, '');
+  return MENU_TRIGGERS.has(key);
+}
+
+// A candidate asking to move their already-scheduled interview (e.g. "I'm
+// not available today, can you reschedule the interview on monday") - see
+// tryHandleReschedule below. Deliberately narrow phrasing to avoid firing on
+// unrelated messages that happen to mention a weekday.
+const RESCHEDULE_RE = /\b(reschedule|postpone|not available|can'?t (make|come)|change (the )?interview|move (the )?interview)\b/i;
+
+// A candidate asking, in their own words, how to apply/whether there's a
+// vacancy (e.g. "how can I apply for job?") - checked at MAIN_MENU/IDLE
+// BEFORE the generic knowledge-base free-form answerer (see routeMessage
+// below), so a real request to apply starts the actual apply flow instead of
+// getting a generic "apply through our website or email" FAQ-style answer
+// that never collects their details at all (a real bug: the LLM/knowledge-
+// base answerer has no concept of the bot's own apply flow, so a genuine
+// apply question was being deflected instead of acted on). Same regex
+// services/commentHandling.js already uses for the equivalent case on public
+// comments, kept in sync in wording.
+const APPLY_INTENT_RE = /\b(apply|applying|vacancy|vacancies|hiring|hire me|job|jobs|interested|how (can|do) i join|walk-?in)\b/i;
+
+// Distinguishes an actual question/knowledge request from a mistyped field
+// value (e.g. a garbled phone number at APPLY_PHONE) - used both to decide
+// whether to interrupt APPLY_NAME for a free-form answer, and to keep the
+// Learning Center (see services/learning.js) free of noise from validation
+// retries that were never really "questions" at all.
+const LOOKS_LIKE_QUESTION_RE = /[?？]|^(what|where|when|why|how|is|are|do|does|can|kya|kitni|kitna)\b/i;
+
+// A candidate backing out mid-application (e.g. "I don't want to apply") -
+// checked at the very top of collectApplyField, before any stage-specific
+// field parsing, so a sentence like this is never mistaken for a literal
+// field value (a real bug: APPLY_NAME accepted "I don't want to apply"
+// verbatim as the candidate's name and asked for their email next, since
+// only actual questions were ever intercepted before that point).
+const DECLINE_APPLY_RE =
+  /\b(don'?t want to apply|do not want to apply|not interested (in applying|anymore)?|not applying|no longer (want|interested)|cancel (my application|this)|stop applying|nahi apply|apply nahi|nai karna|nahi karna|chor do|forget it|never\s*mind|nevermind)\b/i;
+
+// A candidate expressing frustration/dissatisfaction - genuinely different
+// from abusive/profane (see isAbusive) and from a real knowledge-base
+// question (see llm.answerFromKnowledgeBase) - checked in tryFreeForm below,
+// BEFORE the LLM call, so it gets a professional, empathetic acknowledgment
+// instead of the flat "I couldn't understand that" fallback, which reads as
+// tone-deaf toward someone who's already annoyed. Deliberately NOT logged to
+// the Learning Center either (see tryFreeForm) - this isn't a knowledge gap
+// to teach the bot, it's an emotional state to acknowledge.
+const FRUSTRATION_RE =
+  /\b(no\s*one\s*(is\s*)?(reply|replying|responds|responding)|not\s*(reply|replying|responding)|nobody\s*(reply|replies|responds)|ignored|ignoring\s*me|been\s*waiting\s*(for\s*)?(days|hours|so\s*long|too\s*long)|unprofessional|worst\s*service|useless|waste\s*of\s*time|frustrat|disappointed|complain(t)?|kharab\s*service|bekar|faltu)\b/i;
+
+// A candidate explaining they genuinely can't provide something right now
+// (no email, lost their CV, no internet, etc.) rather than just mistyping it
+// - ONLY consulted at APPLY_EMAIL/APPLY_CV (see collectApplyField). Per
+// explicit instruction, name and phone number stay mandatory with no bypass;
+// email and CV must never block scheduling an interview when a candidate
+// genuinely can't provide them right now - a CV excuse just means they bring
+// a hard copy in person instead.
+const EXCUSE_RE =
+  /\b(don'?t have|do\s*not\s*have|nahi\s*hai|nai\s*hai|na\s*hai|mere\s*pas\s*nahi|koi\s*nahi|no\s*(cv|resume|email)|can'?t\s*(send|share|attach|provide|access)|cannot\s*(send|share|attach|provide|access)|unable\s*to|abhi\s*nahi|not\s*available\s*right\s*now|no\s*internet|laptop\s*(kharab|nahi)|phone\s*(kharab|issue)|problem\s*(with|sending)|kho\s*gaya|lost\s*(my|it)|nahi\s*bhej|nahi\s*de)\b/i;
+
+// City matching tolerates common abbreviations and short phrases (e.g. "isb",
+// "I'm from islamabad") in addition to the exact 1/2/3 menu choice, since
+// candidates don't always reply with the literal expected format.
+const CITY_KEYWORDS = {
+  Faisalabad: ['1', 'faisalabad', 'fsd', 'fbad'],
+  Lahore: ['2', 'lahore', 'lhr', 'lhe'],
+  Islamabad: ['3', 'islamabad', 'isb', 'isd'],
+};
+
+function resolveCity(text) {
+  const key = normalizedText(text);
+  if (!key) return null;
+
+  for (const [city, aliases] of Object.entries(CITY_KEYWORDS)) {
+    if (aliases.includes(key)) return city;
+  }
+  // Fall back to substring match for natural sentences, e.g. "I live in Islamabad".
+  // Single-digit aliases are excluded here to avoid matching stray digits.
+  for (const [city, aliases] of Object.entries(CITY_KEYWORDS)) {
+    if (aliases.some((alias) => alias.length >= 3 && key.includes(alias))) return city;
+  }
+  return null;
+}
+
+const AFFIRMATIVE_RE = /^(yes|yeah|yep|yup|correct|confirm(ed)?|ok(ay)?|sure|sahi|theek|thik|haan|han|bilkul|sab\s*sahi|all\s*correct|right)\b/i;
+const NEGATIVE_RE = /^(no|nah|nope|change|ghalat|galat|wrong|edit)\b/i;
+
+function changeFieldRegex(channel) {
+  const fields = channel === 'whatsapp' ? 'role|name|email|city' : 'role|name|phone|email|city';
+  return new RegExp(`\\b(${fields})\\b`, 'i');
+}
+
+function normalizedText(text) {
+  return (text || '').trim().toLowerCase();
+}
+
+async function isAbusive(text) {
+  if (!text) return false;
+  if (containsProfanity(text)) return true;
+  const { abusive } = await llm.classifyTone(text);
+  return abusive;
+}
+
+const LOCATION_KEYWORDS = ['location', 'address', 'where is', 'where are', 'kahan', 'kaha', 'maps', 'map link'];
+
+function looksLikeLocationQuestion(text) {
+  const q = normalizedText(text);
+  return LOCATION_KEYWORDS.some((kw) => q.includes(kw));
+}
+
+// A location question gets special handling instead of going through the
+// generic LLM/keyword answerer: if a specific city is named (e.g. "isb
+// office location"), reply with ONLY that office's address + a real
+// clickable Google Maps link; if no city is named, ask which office instead
+// of dumping all 3 at once.
+function tryLocationQuestion(text, knowledge) {
+  if (!looksLikeLocationQuestion(text)) return null;
+  const city = resolveCity(text);
+  if (city) return { reply: messages.officeLocationDetail(city, knowledge.offices[city]), awaitingCity: false };
+  return { reply: messages.askWhichOfficeLocation(), awaitingCity: true };
+}
+
+// A candidate asking about their interview result/status ("what's my
+// result", "did I pass", "interview ka result kya hua", etc.) - per
+// explicit instruction, the bot never guesses at or shares an actual
+// result, it just tells them HR will share it shortly and gives them that
+// office's direct HR number to follow up sooner if they want. Their office
+// is resolved the same way tryLocationQuestion resolves a named city, else
+// falls back to whatever they already applied under (data.livingCity) or
+// whichever office's WhatsApp/Messenger they're messaging (conversation.office)
+// - only when NONE of those are known does it list every office's number.
+const RESULT_KEYWORDS = [
+  'result', 'selected or not', 'did i pass', 'did i get selected', 'am i selected',
+  'interview status', 'application status', 'select hua', 'pass hua', 'shortlist',
+];
+
+function looksLikeResultQuestion(text) {
+  const q = normalizedText(text);
+  return RESULT_KEYWORDS.some((kw) => q.includes(kw));
+}
+
+function tryResultQuestion(text, knowledge, conversation) {
+  if (!looksLikeResultQuestion(text)) return null;
+  const city = resolveCity(text) || conversation?.data?.livingCity || conversation?.office;
+  if (city && knowledge.offices[city]) {
+    return { reply: messages.interviewResultPending(knowledge.offices[city]) };
+  }
+  return { reply: messages.interviewResultPendingAnyOffice(knowledge.offices) };
+}
+
+// Detects an Aims-related free-form question at any point in the
+// conversation (per spec Section 4) and answers it from the knowledge base,
+// then nudges the candidate back to whatever they were doing.
+//
+// When the candidate asks "where's your office?" with no city named (and
+// they're not mid-application, i.e. pendingStage is null), the reply asks
+// which office - but without also moving conversation.stage to
+// GENERAL_INFO_LOCATION here, a follow-up like "isb" has nothing to land on
+// and falls through to the generic "couldn't understand" fallback instead of
+// resolving to that office. Mid-application (pendingStage set), we deliberately
+// do NOT touch the stage so the interrupted apply flow resumes correctly.
+async function tryFreeForm(text, knowledge, pendingStage, conversation) {
+  if (!text) return { handled: false };
+
+  if (FRUSTRATION_RE.test(text)) {
+    const nudge = messages.guideBackToField(pendingStage);
+    return { handled: true, reply: `${messages.frustrationAck()}\n\n${nudge}` };
+  }
+
+  const location = tryLocationQuestion(text, knowledge);
+  if (location) {
+    if (location.awaitingCity && pendingStage === null && conversation) {
+      conversation.stage = STAGES.GENERAL_INFO_LOCATION;
+    }
+    const nudge = messages.guideBackToField(pendingStage);
+    return { handled: true, reply: `${location.reply}\n\n${nudge}` };
+  }
+
+  const resultQuestion = tryResultQuestion(text, knowledge, conversation);
+  if (resultQuestion) {
+    const nudge = messages.guideBackToField(pendingStage);
+    return { handled: true, reply: `${resultQuestion.reply}\n\n${nudge}` };
+  }
+
+  const answer = await llm.answerFromKnowledgeBase(text, knowledge, { allowSmallTalk: pendingStage === null });
+  if (!answer || answer === 'NOT_RELEVANT') {
+    // Only log things that actually look like a question/knowledge request -
+    // not every mistyped phone number or stray word that fails a field
+    // validation and happens to fall through to here. Surfaced in the Admin
+    // Panel's Learning Center so a human can teach the bot the right answer
+    // (see services/learning.js for why this stays human-reviewed rather
+    // than fully automatic).
+    if (LOOKS_LIKE_QUESTION_RE.test((text || '').trim()) || text.trim().split(/\s+/).length >= 4) {
+      learning.logUnanswered({
+        channel: conversation?.channel || 'whatsapp',
+        contactId: conversation?.contact_id || null,
+        question: text,
+      });
+    }
+    return { handled: false };
+  }
+  const nudge = messages.guideBackToField(pendingStage);
+  return { handled: true, reply: `${answer}\n\n${nudge}` };
+}
+
+function currentMenuText(conversation) {
+  if (conversation.stage === STAGES.GENERAL_INFO_LOCATION) return messages.askWhichOfficeLocation();
+  return messages.mainMenu(conversation.channel);
+}
+
+// If this phone+city already has an interview_date on file within the
+// re-application cooldown (see RESCHEDULE_COOLDOWN_MS), returns the ready-
+// to-send reminder message; otherwise returns null so the caller proceeds
+// with normal collection. Shared by enterApplyFlow (candidate re-triggers
+// "Applying For Job" with every field already filled) and the APPLY_CITY
+// stage handler below (candidate freshly re-answers city after being
+// re-asked) - both are real places a RETURNING candidate's city becomes
+// trustworthy enough to check, per the comments at each call site.
+function alreadyHasRecentInterviewReply(conversation, knowledge, city) {
+  const phone = resolveCandidatePhone(conversation);
+  const existingLead = leadsService.findLeadByPhoneAndCity(phone, city);
+  const withinCooldown =
+    existingLead?.interview_date != null && Date.now() - existingLead.interview_date < RESCHEDULE_COOLDOWN_MS;
+  if (!withinCooldown) return null;
+  const office = knowledge.offices[city];
+  const dateStr = formatInterviewDate(new Date(existingLead.interview_date));
+  return messages.alreadyHasRecentInterview(conversation.data.name, office, dateStr, knowledge.website);
+}
+
+// Figures out the next missing field and enters (or re-enters) the apply
+// flow. If every field is already filled in (candidate already completed an
+// application), it does NOT silently re-collect - it surfaces the existing
+// application per spec ("recognize the phone number and mention you already
+// have one on file"), then only re-asks for city/CV so a genuine second,
+// explicit apply attempt can still produce a (possibly different-city) row.
+// City still has to be re-asked (cheap - a single digit - and the only way
+// to tell a same-city return visit apart from a genuine different-city
+// re-application), but once it's freshly re-answered, if THAT city is still
+// within the re-application cooldown (see RESCHEDULE_COOLDOWN_MS), the CV
+// question is skipped entirely rather than asking for a file that would
+// just be discarded a moment later once handleConfirmStage re-detects the
+// same cooldown - a real glitch found live (details "already in the chat"
+// being asked for again with nothing to actually gain from it).
+function enterApplyFlow(conversation, knowledge) {
+  const data = conversation.data;
+
+  if (!data.sourceOffice) data.sourceOffice = conversation.office || conversation.channel;
+
+  const openRoles = knowledge.openRoles || [];
+  if (!data.jobTitle) {
+    if (openRoles.length > 1) {
+      conversation.stage = STAGES.APPLY_ROLE;
+      return messages.askWhichRole(openRoles);
+    }
+    // Single open role - fold the role name into the same first message
+    // rather than making the candidate confirm a role there's no choice about.
+    data.jobTitle = openRoles[0]?.title || 'Business Sales Executive';
+  }
+
+  if (!data.name) {
+    conversation.stage = STAGES.APPLY_NAME;
+    return messages.rolesOpenIntro(knowledge);
+  }
+
+  // WhatsApp auto-captures the phone number from the webhook payload itself
+  // (spec-critical: never ask on WhatsApp). Messenger/Instagram never expose
+  // a real phone number, so it has to be collected explicitly there instead.
+  if (conversation.channel !== 'whatsapp' && !data.phone) {
+    conversation.stage = STAGES.APPLY_PHONE;
+    return messages.askPhone();
+  }
+
+  if (!data.email) {
+    conversation.stage = STAGES.APPLY_EMAIL;
+    return messages.askEmail();
+  }
+  if (!data.livingCity) {
+    conversation.stage = STAGES.APPLY_CITY;
+    return messages.askCity();
+  }
+  if (!data.cvLink) {
+    // Reached here with a city but no CV in exactly two cases: a genuinely
+    // first-time candidate (no existing lead, proceeds normally below), or a
+    // RETURNING candidate who just freshly re-answered the city question
+    // above (see the reset at the bottom of this function) - only in that
+    // second case can data.livingCity actually be trusted as "what they want
+    // right now" rather than a stale leftover value, which is why this check
+    // sits here and not any earlier (checking before city was re-confirmed
+    // would wrongly fire using their OLD city even when they're now applying
+    // to a genuinely different one - a real bug found live).
+    const reminder = alreadyHasRecentInterviewReply(conversation, knowledge, data.livingCity);
+    if (reminder) {
+      conversation.stage = STAGES.IDLE;
+      return reminder;
+    }
+    conversation.stage = STAGES.APPLY_CV;
+    return messages.askCv(conversation.channel);
+  }
+
+  const nudge = messages.alreadyAppliedNudge(conversation.completed_city || data.livingCity);
+  data.livingCity = null;
+  data.cvLink = null;
+  conversation.stage = STAGES.APPLY_CITY;
+  return `${nudge}\n\n${messages.askCity()}`;
+}
+
+// The candidate's contactable phone number: on WhatsApp this IS the contact
+// ID (auto-captured); on Messenger/Instagram it's whatever they typed in
+// the APPLY_PHONE step, since those channels never expose a real number.
+function resolveCandidatePhone(conversation) {
+  return conversation.channel === 'whatsapp' ? conversation.contact_id : conversation.data.phone;
+}
+
+async function finalizeApplication(conversation, knowledge, city, cvLink, interviewDateObj) {
+  const data = conversation.data;
+  data.livingCity = city;
+  data.cvLink = cvLink || null;
+
+  // Surfaces the email/CV excuse bypass (see EXCUSE_RE) to HR directly in
+  // the Sheet/dashboard notes column - without this, a blank email or
+  // missing CV link would otherwise look identical to an unexplained gap or
+  // a Drive upload failure.
+  const skipNotes = [];
+  if (data.emailSkipped) skipNotes.push('Candidate could not provide an email.');
+  if (data.cvSkipped) skipNotes.push('Candidate will bring a hard copy of their CV to the interview.');
+
+  const interviewDate = interviewDateObj ? interviewDateObj.getTime() : null;
+  const lead = {
+    dateTime: formatSheetDateTime(),
+    name: data.name,
+    phone: resolveCandidatePhone(conversation),
+    email: data.email,
+    cvLink: data.cvLink,
+    livingCity: city,
+    jobAppliedFor: data.jobTitle || knowledge.openRoles[0]?.title || 'Business Sales Executive',
+    sourceOffice: data.sourceOffice || conversation.office || conversation.channel,
+    channel: conversation.channel,
+    notes: skipNotes.join(' '),
+    interviewDate,
+  };
+
+  // Reserve this candidate's slot in the LOCAL database FIRST, synchronously,
+  // with NO await between resolveNextAvailableInterviewDate's count-check
+  // (see MAX_INTERVIEWS_PER_OFFICE_PER_DAY above) and this write. This is a
+  // real fix for a real bug: the Google Sheets call below is a slow network
+  // round trip, and while it's in flight, other candidates' messages get
+  // processed concurrently by the event loop - each doing their OWN count
+  // check against the local DB, which previously hadn't been updated yet
+  // because this write only happened AFTER that Sheets call. A burst of
+  // simultaneous applicants (e.g. from an ad campaign) could all pass the
+  // check before any of them had written their row, overbooking one day (a
+  // real 130-on-one-day / 50-on-another split was observed against the
+  // 80/day cap). Writing here, before any async I/O, closes that window -
+  // Node's single-threaded event loop guarantees nothing else can run
+  // between resolveNextAvailableInterviewDate's read and this write, so the
+  // very next candidate's count check always sees this reservation already
+  // counted.
+  leadsService.upsertLocalLead({ ...lead, channel: conversation.channel, interviewDate });
+
+  try {
+    const result = await googleSheets.upsertLeadRow(city, lead);
+    leadsService.upsertLocalLead({ ...lead, channel: conversation.channel, sheetRowNumber: result.rowNumber, interviewDate });
+  } catch (err) {
+    console.error('[flowEngine] Failed to sync lead to Google Sheets:', err.message);
+    const failureNote = [`Sheet sync failed: ${err.message}`, ...skipNotes].join(' ');
+    leadsService.upsertLocalLead({ ...lead, channel: conversation.channel, notes: failureNote, interviewDate });
+  }
+
+  conversation.application_completed = true;
+  conversation.completed_city = city;
+  conversation.stage = STAGES.IDLE;
+
+  return messages.applicationConfirmation(data.name, city, conversation.channel);
+}
+
+// After a couple of failed attempts at the same pending field, stop
+// mechanically repeating the identical prompt and reframe it around the
+// actual goal instead ("I just need X so I can schedule your interview").
+function bumpRetry(data, stage, fallbackMessage) {
+  data.retryCounts = data.retryCounts || {};
+  data.retryCounts[stage] = (data.retryCounts[stage] || 0) + 1;
+  if (data.retryCounts[stage] >= 2) return messages.askForPendingFieldFirmly(stage);
+  return fallbackMessage();
+}
+
+function resetRetry(data, stage) {
+  if (data.retryCounts) data.retryCounts[stage] = 0;
+}
+
+async function collectApplyField(conversation, knowledge, { text, media }) {
+  const stage = conversation.stage;
+  const data = conversation.data;
+
+  // Checked before any stage-specific field parsing below, at every apply
+  // stage - a candidate backing out mid-application must never be swallowed
+  // as a literal field value (see DECLINE_APPLY_RE above for the real bug
+  // this fixes). Keeps the channel-derived bookkeeping (profileUsername,
+  // sourceOffice) but drops everything actually collected so far, since
+  // they're explicitly no longer applying.
+  if (DECLINE_APPLY_RE.test(text || '')) {
+    conversation.data = { profileUsername: data.profileUsername, sourceOffice: data.sourceOffice };
+    conversation.stage = STAGES.MAIN_MENU;
+    return `${messages.declinedApplyAck()}\n\n${messages.mainMenu(conversation.channel)}`;
+  }
+
+  // If the candidate already reached confirmation once, we're re-collecting
+  // a single field they asked to correct from that step - go straight back
+  // to confirmation instead of re-walking the rest of the forward sequence
+  // (which would otherwise re-ask city/CV unnecessarily). Deliberately a
+  // dedicated flag rather than `!!data.cvLink` - cvLink can legitimately be
+  // null even after reaching confirmation (a genuine "bring it in hard copy"
+  // excuse, or a Drive upload failure), so it can't be trusted as a proxy.
+  const isEditingAfterConfirm = !!data.reachedConfirm;
+
+  if (stage === STAGES.APPLY_ROLE) {
+    const openRoles = knowledge.openRoles || [];
+    const idx = parseInt(normalizedText(text), 10) - 1;
+    if (Number.isInteger(idx) && openRoles[idx]) {
+      data.jobTitle = openRoles[idx].title;
+      resetRetry(data, stage);
+      if (isEditingAfterConfirm) {
+        conversation.stage = STAGES.APPLY_CONFIRM;
+        return messages.confirmationSummary(data);
+      }
+      conversation.stage = STAGES.APPLY_NAME;
+      return messages.askNameForRole(data.jobTitle);
+    }
+    const ff = await tryFreeForm(text, knowledge, stage, conversation);
+    if (ff.handled) return ff.reply;
+    return bumpRetry(data, stage, messages.invalidRole);
+  }
+
+  if (stage === STAGES.APPLY_NAME) {
+    const looksLikeQuestion = LOOKS_LIKE_QUESTION_RE.test((text || '').trim());
+    if (looksLikeQuestion) {
+      const ff = await tryFreeForm(text, knowledge, stage, conversation);
+      if (ff.handled) return ff.reply;
+    }
+    if (!text || !text.trim()) return messages.rolesOpenIntro(knowledge);
+    data.name = text.trim();
+    resetRetry(data, stage);
+    if (isEditingAfterConfirm) {
+      conversation.stage = STAGES.APPLY_CONFIRM;
+      return messages.confirmationSummary(data);
+    }
+    if (conversation.channel !== 'whatsapp' && !data.phone) {
+      conversation.stage = STAGES.APPLY_PHONE;
+      return messages.askPhone();
+    }
+    conversation.stage = STAGES.APPLY_EMAIL;
+    return messages.askEmail();
+  }
+
+  if (stage === STAGES.APPLY_PHONE) {
+    if (text && isValidPakistaniPhone(text)) {
+      data.phone = normalizePakistaniPhone(text);
+      resetRetry(data, stage);
+      if (isEditingAfterConfirm) {
+        conversation.stage = STAGES.APPLY_CONFIRM;
+        return messages.confirmationSummary(data);
+      }
+      conversation.stage = STAGES.APPLY_EMAIL;
+      return messages.askEmail();
+    }
+    const ff = await tryFreeForm(text, knowledge, stage, conversation);
+    if (ff.handled) return ff.reply;
+    return bumpRetry(data, stage, messages.invalidPhone);
+  }
+
+  if (stage === STAGES.APPLY_EMAIL) {
+    // Strip a stray leading "@" before validating - candidates commonly
+    // paste their address like a social handle (e.g. "@name@gmail.com"),
+    // and that shouldn't cost them a retry when the fix is obvious.
+    const cleanedEmail = cleanEmailCandidate(text);
+    if (cleanedEmail && isValidEmail(cleanedEmail)) {
+      data.email = cleanedEmail;
+      data.emailSkipped = false;
+      resetRetry(data, stage);
+      if (isEditingAfterConfirm) {
+        conversation.stage = STAGES.APPLY_CONFIRM;
+        return messages.confirmationSummary(data);
+      }
+      conversation.stage = STAGES.APPLY_CITY;
+      return messages.askCity();
+    }
+    const ff = await tryFreeForm(text, knowledge, stage, conversation);
+    if (ff.handled) return ff.reply;
+
+    // An explicit excuse skips the retry ladder entirely; otherwise, after
+    // two failed attempts (the same threshold askForPendingFieldFirmly
+    // already uses), stop asking and move on rather than getting the
+    // candidate stuck in a loop over an email address they can't provide.
+    const priorRetries = (data.retryCounts && data.retryCounts[stage]) || 0;
+    if (EXCUSE_RE.test(text || '') || priorRetries >= 2) {
+      data.email = null;
+      data.emailSkipped = true;
+      resetRetry(data, stage);
+      if (isEditingAfterConfirm) {
+        conversation.stage = STAGES.APPLY_CONFIRM;
+        return messages.confirmationSummary(data);
+      }
+      conversation.stage = STAGES.APPLY_CITY;
+      return `${messages.emailSkippedNudge()}\n\n${messages.askCity()}`;
+    }
+
+    if (text && text.trim().startsWith('@')) {
+      return bumpRetry(data, stage, messages.invalidEmailStrayAt);
+    }
+    return bumpRetry(data, stage, messages.invalidEmail);
+  }
+
+  if (stage === STAGES.APPLY_CITY) {
+    const city = resolveCity(text);
+    if (city) {
+      data.livingCity = city;
+      resetRetry(data, stage);
+      // Checked BEFORE the isEditingAfterConfirm branch below (not just in
+      // the fresh-collection path) because reachedConfirm, once set on a
+      // completed application, is never cleared - a candidate messaging
+      // again on the SAME day (conversation.data never reset - contrast
+      // with the 2+ day inactivity reset, see checklist #6) hits THIS
+      // branch every time they re-answer city, not the fresh-collection one
+      // below. A returning candidate still within the cooldown for the city
+      // they just picked has nothing left to collect - skip straight to the
+      // reminder rather than the confirm-summary/CV question, which would
+      // just be discarded a moment later anyway (a real glitch found live).
+      const reminder = alreadyHasRecentInterviewReply(conversation, knowledge, city);
+      if (reminder) {
+        conversation.stage = STAGES.IDLE;
+        return reminder;
+      }
+      if (isEditingAfterConfirm) {
+        conversation.stage = STAGES.APPLY_CONFIRM;
+        return messages.confirmationSummary(data);
+      }
+      conversation.stage = STAGES.APPLY_CV;
+      return messages.askCv(conversation.channel);
+    }
+    const ff = await tryFreeForm(text, knowledge, stage, conversation);
+    if (ff.handled) return ff.reply;
+    return bumpRetry(data, stage, messages.invalidCity);
+  }
+
+  if (stage === STAGES.APPLY_CV) {
+    if (media && (media.type === 'document' || media.type === 'image')) {
+      let cvLink = null;
+      try {
+        // WhatsApp media needs Meta's two-step media-ID resolve; Messenger/
+        // Instagram attachments already carry a direct download URL.
+        const downloaded =
+          conversation.channel === 'whatsapp'
+            ? await whatsapp.downloadMedia(conversation.office, media.id)
+            : await metaMessaging.downloadAttachment(media.url);
+
+        const candidatePhone = resolveCandidatePhone(conversation) || conversation.contact_id;
+        const filename = media.filename || `CV_${String(candidatePhone).replace(/\D/g, '')}_${Date.now()}`;
+        // File under the office matching the candidate's SELECTED LIVING
+        // CITY, not necessarily the number/channel they messaged - each
+        // office can have its own Drive folder (falls back to shared if unset).
+        const targetOffice = whatsapp.getOfficeByCity(data.livingCity);
+        const uploaded = await googleDrive.uploadCv({
+          buffer: downloaded.buffer,
+          mimeType: downloaded.mimeType,
+          filename,
+          folderId: targetOffice?.drive_folder_id || null,
+        });
+        cvLink = uploaded.link;
+      } catch (err) {
+        console.error('[flowEngine] CV upload failed after retries:', err.message);
+        cvLink = null; // Sheet will show "CV Not Available - Retry Needed" per spec.
+      }
+      data.cvLink = cvLink;
+      data.cvSkipped = false;
+      resetRetry(data, stage);
+      data.reachedConfirm = true;
+      conversation.stage = STAGES.APPLY_CONFIRM;
+      return messages.confirmationSummary(data);
+    }
+
+    const ff = await tryFreeForm(text, knowledge, stage, conversation);
+    if (ff.handled) return ff.reply;
+
+    // Same reasoning as APPLY_EMAIL above: an explicit excuse (or two failed
+    // attempts) moves on without the CV rather than getting the candidate
+    // stuck - they bring a hard copy to the interview instead. Interview
+    // scheduling must never be blocked on this.
+    const priorRetries = (data.retryCounts && data.retryCounts[stage]) || 0;
+    if (EXCUSE_RE.test(text || '') || priorRetries >= 2) {
+      data.cvLink = null;
+      data.cvSkipped = true;
+      resetRetry(data, stage);
+      data.reachedConfirm = true;
+      conversation.stage = STAGES.APPLY_CONFIRM;
+      return `${messages.cvHardCopyNudge()}\n\n${messages.confirmationSummary(data)}`;
+    }
+
+    return bumpRetry(data, stage, messages.invalidCv);
+  }
+
+  if (stage === STAGES.APPLY_CONFIRM) {
+    return handleConfirmStage(conversation, knowledge, text);
+  }
+
+  return messages.mainMenu(conversation.channel);
+}
+
+// Per explicit instruction: caps walk-in interviews at 80/day for any one
+// office, so a single day never silently piles up past a manageable number -
+// anyone past the cap is automatically scheduled for the next available day
+// instead. Rolls forward day-by-day (skipping Sunday, same rule
+// nextInterviewDate itself applies for the very first day) until it finds
+// one under the cap. The 60-day iteration limit is just a safety net against
+// a pathological state (e.g. the cap misconfigured to 0) looping forever -
+// it books the 60th day outright rather than hanging.
+const MAX_INTERVIEWS_PER_OFFICE_PER_DAY = 80;
+
+// Per explicit instruction: a candidate who re-applies to the SAME city
+// within 20 days of an interview_date already on file for them there does
+// NOT get booked into a fresh slot - they're reminded of the existing one
+// instead (see handleConfirmStage below). Once 20+ days have passed since
+// that date (whether it's already happened or is still upcoming), a fresh
+// application resumes normal scheduling via resolveNextAvailableInterviewDate.
+// (Originally 10 days, widened to 20 per explicit instruction.)
+const RESCHEDULE_COOLDOWN_MS = 20 * 24 * 60 * 60 * 1000;
+
+function resolveNextAvailableInterviewDate(city) {
+  let date = nextInterviewDate(new Date());
+  for (let i = 0; i < 60; i++) {
+    if (leadsService.countInterviewsOnDate(city, date.getTime()) < MAX_INTERVIEWS_PER_OFFICE_PER_DAY) {
+      return date;
+    }
+    date = nextInterviewDayAfter(date);
+  }
+  return date;
+}
+
+// Lets the candidate confirm their collected details, or name a specific
+// field ("name"/"phone"/"email"/"city") to redo before the application is
+// actually written to the Sheet/Drive. Only on confirmation do we finalize
+// AND send the interview invite, using the exact name captured for THIS
+// conversation (never mixed up with another candidate's).
+async function handleConfirmStage(conversation, knowledge, text) {
+  const data = conversation.data;
+  const key = normalizedText(text);
+
+  if (AFFIRMATIVE_RE.test(key)) {
+    const phone = resolveCandidatePhone(conversation);
+    const existingLead = leadsService.findLeadByPhoneAndCity(phone, data.livingCity);
+    const withinCooldown =
+      existingLead?.interview_date != null && Date.now() - existingLead.interview_date < RESCHEDULE_COOLDOWN_MS;
+
+    const interviewDateObj = withinCooldown
+      ? new Date(existingLead.interview_date)
+      : resolveNextAvailableInterviewDate(data.livingCity);
+    const confirmMsg = await finalizeApplication(conversation, knowledge, data.livingCity, data.cvLink, interviewDateObj);
+    const office = knowledge.offices[data.livingCity];
+    const dateStr = formatInterviewDate(interviewDateObj);
+    const followUp = withinCooldown
+      ? messages.alreadyHasRecentInterview(data.name, office, dateStr, knowledge.website)
+      : messages.interviewInvite(data.name, office, dateStr, knowledge.website);
+    return `${confirmMsg}\n\n${followUp}`;
+  }
+
+  const fieldMatch = key.match(changeFieldRegex(conversation.channel));
+  if (fieldMatch) {
+    const field = fieldMatch[1];
+    if (field === 'role') {
+      data.jobTitle = null;
+      conversation.stage = STAGES.APPLY_ROLE;
+      return messages.askWhichRole(knowledge.openRoles || []);
+    }
+    if (field === 'name') {
+      data.name = null;
+      conversation.stage = STAGES.APPLY_NAME;
+      return messages.reAskName();
+    }
+    if (field === 'phone') {
+      data.phone = null;
+      conversation.stage = STAGES.APPLY_PHONE;
+      return messages.reAskPhone();
+    }
+    if (field === 'email') {
+      data.email = null;
+      conversation.stage = STAGES.APPLY_EMAIL;
+      return messages.reAskEmail();
+    }
+    data.livingCity = null;
+    conversation.stage = STAGES.APPLY_CITY;
+    return messages.reAskCity();
+  }
+
+  if (NEGATIVE_RE.test(key)) {
+    return messages.askWhichFieldToChange(conversation.channel !== 'whatsapp');
+  }
+
+  const ff = await tryFreeForm(text, knowledge, STAGES.APPLY_CONFIRM, conversation);
+  if (ff.handled) return ff.reply;
+
+  return messages.confirmationSummary(data);
+}
+
+// A candidate who already has an interview scheduled asking to move it to a
+// named day (e.g. "reschedule the interview on monday") gets the exact same
+// invite template resent with the new day, instead of the generic "couldn't
+// understand" fallback - and the new date is persisted so the Scheduled
+// Interviews dashboard reflects it too. Returns null (falls through to
+// normal handling) if this doesn't look like a reschedule request, if no
+// day was named, or if the candidate never actually completed an
+// application in the first place.
+async function tryHandleReschedule(conversation, knowledge, text) {
+  if (!conversation.application_completed || !conversation.completed_city) return null;
+  if (!RESCHEDULE_RE.test(text || '')) return null;
+
+  const resolved = resolveRequestedWeekday(text, new Date());
+  if (!resolved) return null;
+  if (resolved.isSunday) return messages.rescheduleSundayClosed();
+  if (resolved.isFirstSaturdayHoliday) return messages.rescheduleFirstSaturdayClosed();
+
+  const city = conversation.completed_city;
+  const office = knowledge.offices[city];
+  const phone = resolveCandidatePhone(conversation);
+  await leadsService.updateInterviewDate(phone, city, resolved.date.getTime());
+
+  return messages.rescheduleConfirmed(conversation.data.name, office, formatInterviewDate(resolved.date), knowledge.website);
+}
+
+async function routeMessage(conversation, knowledge, { text, media }) {
+  const key = normalizedText(text);
+  const isApplyStage = [
+    STAGES.APPLY_ROLE,
+    STAGES.APPLY_NAME,
+    STAGES.APPLY_PHONE,
+    STAGES.APPLY_EMAIL,
+    STAGES.APPLY_CITY,
+    STAGES.APPLY_CV,
+    STAGES.APPLY_CONFIRM,
+  ].includes(conversation.stage);
+
+  if (isApplyStage) {
+    return collectApplyField(conversation, knowledge, { text, media });
+  }
+
+  if (isMenuTrigger(text)) {
+    conversation.stage = STAGES.MAIN_MENU;
+    return messages.mainMenu(conversation.channel);
+  }
+
+  if (conversation.stage === STAGES.GENERAL_INFO_LOCATION) {
+    const city = resolveCity(text);
+    if (city) {
+      conversation.stage = STAGES.IDLE;
+      return `${messages.officeLocationDetail(city, knowledge.offices[city])}\n\n${messages.menuFooter()}`;
+    }
+    const ff = await tryFreeForm(text, knowledge, null, conversation);
+    if (ff.handled) return ff.reply;
+    return messages.askWhichOfficeLocation();
+  }
+
+  // MAIN_MENU or IDLE (post-application free chat) - the one flat menu
+  // covers roles, locations, timings, and salary directly; "Interact with
+  // HR" and the separate General Information sub-menu were both removed per
+  // explicit instruction.
+  if (key === '1') return enterApplyFlow(conversation, knowledge);
+  if (key === '2') {
+    conversation.stage = STAGES.GENERAL_INFO_LOCATION;
+    return messages.askWhichOfficeLocation();
+  }
+  if (key === '3') return messages.officeTimings(knowledge);
+  if (key === '4') return messages.basicSalaryAnswer(knowledge);
+
+  const reschedule = await tryHandleReschedule(conversation, knowledge, text);
+  if (reschedule) return reschedule;
+
+  // A genuine apply request phrased as free text ("how can I apply for
+  // job?", "I'm interested", "any vacancies?") must start the real apply
+  // flow, exactly like typing "1" - checked before tryFreeForm below so the
+  // generic knowledge-base answerer never gets a chance to deflect it with a
+  // generic "apply through our website/email" style answer instead of
+  // actually collecting their details (see APPLY_INTENT_RE above).
+  if (APPLY_INTENT_RE.test(text || '')) return enterApplyFlow(conversation, knowledge);
+
+  const ff = await tryFreeForm(text, knowledge, null, conversation);
+  if (ff.handled) return ff.reply;
+  return `${messages.sorryCannotAnswer()}\n\n${currentMenuText(conversation)}`;
+}
+
+// Converts the (unchanged, plain-text) `reply` into a WhatsApp interactive
+// button/list payload where one applies - purely a WhatsApp presentation
+// layer, decided from `conversation.stage` (what's being asked NEXT, after
+// routeMessage already ran) plus a stable substring unique to that menu's
+// wording, so it never touches or depends on any routing/flow logic. If
+// nothing matches, returns null and the caller sends `reply` as plain text
+// exactly as before - Messenger/Instagram are entirely unaffected since this
+// is only ever called for channel === 'whatsapp'.
+//
+// Example - the city question: askCity()/reAskCity() both end with
+// "Which city do you currently live in?" while stage is APPLY_CITY, so this
+// swaps the numbered "1. Faisalabad / 2. Lahore / 3. Islamabad" text for 3
+// tappable reply buttons carrying ids city_faisalabad/city_lahore/
+// city_islamabad. webhook.js's resolveInteractiveText() maps a tap on one of
+// those back to the literal city name string, which flows into the exact
+// same resolveCity() that already understands "Faisalabad"/"1"/"fsd" typed
+// by hand - so tapping and typing are handled identically downstream.
+function buildWhatsAppInteractive(conversation, knowledge, reply) {
+  const stage = conversation.stage;
+  // Trailing "Reply with X/Y/Z." instruction line is redundant once buttons
+  // are shown - stripped only where every source text ends with one on its
+  // own line; left alone everywhere else (safer than guessing).
+  const withoutInstruction = reply.replace(/\n+Reply[^\n]*$/i, '').trimEnd();
+
+  // 4 flat options now (roles/locations/timings/salary) exceeds WhatsApp's
+  // hard 3-button limit for "reply buttons", so this uses an interactive
+  // LIST instead (same shape the old, now-removed General Information
+  // sub-menu used to use) - up to 10 rows supported.
+  if (stage === STAGES.MAIN_MENU && reply.includes('How may I help you today?')) {
+    return {
+      list: {
+        body: withoutInstruction,
+        buttonLabel: 'Choose an option',
+        sections: [
+          {
+            rows: [
+              { id: 'menu_roles', title: 'Applying For Job' },
+              { id: 'menu_locations', title: 'Office Locations' },
+              { id: 'menu_timings', title: 'Office Timings' },
+              { id: 'menu_salary', title: 'Basic Salary' },
+            ],
+          },
+        ],
+      },
+    };
+  }
+
+  if (stage === STAGES.APPLY_CITY && /which city do you currently live in\?/i.test(reply)) {
+    return {
+      buttons: {
+        body: withoutInstruction,
+        buttons: [
+          { id: 'city_faisalabad', title: 'Faisalabad' },
+          { id: 'city_lahore', title: 'Lahore' },
+          { id: 'city_islamabad', title: 'Islamabad' },
+        ],
+      },
+    };
+  }
+
+  if (stage === STAGES.GENERAL_INFO_LOCATION && reply.includes("Which office's location would you like?")) {
+    return {
+      buttons: {
+        body: withoutInstruction,
+        buttons: [
+          { id: 'loc_faisalabad', title: 'Faisalabad' },
+          { id: 'loc_lahore', title: 'Lahore' },
+          { id: 'loc_islamabad', title: 'Islamabad' },
+        ],
+      },
+    };
+  }
+
+  if (stage === STAGES.APPLY_ROLE && reply.includes('hiring for multiple roles')) {
+    const openRoles = knowledge.openRoles || [];
+    return {
+      list: {
+        body: withoutInstruction,
+        buttonLabel: 'Choose a role',
+        sections: [
+          {
+            rows: openRoles.slice(0, 10).map((r, i) => ({ id: `role_${i + 1}`, title: r.title })),
+          },
+        ],
+      },
+    };
+  }
+
+  if (stage === STAGES.APPLY_CONFIRM && reply.includes('Are these correct?')) {
+    return {
+      buttons: {
+        body: reply,
+        buttons: [
+          { id: 'confirm_yes', title: 'Yes, correct' },
+          { id: 'confirm_no', title: 'No, edit' },
+        ],
+      },
+    };
+  }
+
+  if (stage === STAGES.APPLY_CONFIRM && reply.includes('Which detail would you like to change')) {
+    return {
+      list: {
+        body: reply,
+        buttonLabel: 'Choose a field',
+        sections: [
+          {
+            rows: [
+              { id: 'field_role', title: 'Role' },
+              { id: 'field_name', title: 'Name' },
+              { id: 'field_email', title: 'Email' },
+              { id: 'field_city', title: 'City' },
+            ],
+          },
+        ],
+      },
+    };
+  }
+
+  return null;
+}
+
+// Resolves an inbound attachment to a real, viewable link purely for the
+// Admin Panel's live Conversations inbox (see services/conversationsAdmin.js
+// + ConversationsInbox.jsx) - completely separate from, and independent of,
+// the CV-specific download/upload that already happens in collectApplyField
+// during APPLY_CV. That existing path is left entirely untouched here, so
+// this can never regress the actual application flow even if it fails - any
+// error just falls back to the old "[type attachment]" placeholder text,
+// same as before this existed.
+//
+// Stored in our own DB (mediaStore) rather than Google Drive - the dashboard
+// preview doesn't need Drive at all, and depending on it meant every chat
+// image/doc broke whenever the shared Drive OAuth token got invalidated by
+// "Sign in with Google" being redone in another environment (local vs VPS).
+async function resolveMediaForInboxLog({ channel, officeCity, media }) {
+  if (!media) return null;
+  try {
+    const downloaded =
+      channel === 'whatsapp' ? await whatsapp.downloadMedia(officeCity, media.id) : await metaMessaging.downloadAttachment(media.url);
+
+    const filename = media.filename || `attachment_${Date.now()}`;
+    let storeBuffer = downloaded.buffer;
+    let storeMimeType = downloaded.mimeType;
+    // WhatsApp voice notes arrive as Opus-in-Ogg - Chrome's <audio> element
+    // has a long-standing weak spot playing that back reliably (duration/
+    // playback can silently fail even on a structurally valid file), so the
+    // dashboard's own copy is transcoded to MP3, which has universal <audio>
+    // support. This never touches the candidate's original file - only what
+    // WE display in the dashboard.
+    if (media.type === 'audio') {
+      storeBuffer = await audioTranscode.transcodeToMp3(downloaded.buffer);
+      storeMimeType = 'audio/mpeg';
+    }
+
+    const id = mediaStore.saveMedia({ buffer: storeBuffer, mimeType: storeMimeType, filename });
+    const displayType = media.type === 'image' || media.type === 'audio' ? media.type : 'document';
+    return `/api/media/${id}?type=${displayType}&name=${encodeURIComponent(filename)}`;
+  } catch (err) {
+    console.error('[flowEngine] Failed to resolve attachment for the Conversations inbox (non-fatal):', err.message);
+    return null;
+  }
+}
+
+// `channel` is 'whatsapp' (default), 'messenger', or 'instagram'.
+// `officeCity` only applies to WhatsApp (per-office numbers); Messenger/
+// Instagram are single, company-wide accounts, so it's null for those.
+// `from` is the raw sender identifier: a WhatsApp phone number, or a
+// page-scoped PSID/IGSID for the other two.
+async function handleIncomingMessage({ channel = 'whatsapp', officeCity, from, text, media }) {
+  const contactId = channel === 'whatsapp' ? normalizePakistaniPhone(from) : `${channel}:${from}`;
+  const logOffice = officeCity || channel;
+
+  const resolvedMediaLink = await resolveMediaForInboxLog({ channel, officeCity, media });
+  logMessage({
+    office: logOffice,
+    phone: contactId,
+    direction: 'in',
+    message: text || resolvedMediaLink || `[${media?.type || 'unknown'} attachment]`,
+  });
+
+  const { conversation, wasReset } = loadOrCreate(contactId, channel, officeCity || null);
+  conversation.channel = channel;
+  if (officeCity) conversation.office = officeCity;
+  // A new inbound message always marks the conversation unread - separate
+  // from escalation_pending (which only means "asked for HR, not replied to
+  // yet") - this is what drives the sidebar's unread count badges (see
+  // services/conversationsAdmin.js getThread/getSocialThread, which clear it
+  // the moment someone actually opens the thread).
+  conversation.unread = 1;
+
+  // Instagram/Messenger never give us a name or handle in the webhook itself
+  // (just the raw PSID/IGSID) - fetched once per contact from Meta's Graph
+  // API and cached in `data.profileUsername` so the dashboard can show a real
+  // name instead of that raw id (see services/conversationsAdmin.js
+  // rowToConversation). Kept deliberately separate from `data.name` (the
+  // candidate's own typed name from the apply flow below) - this is just
+  // their platform profile, not something they explicitly gave HR.
+  if (channel !== 'whatsapp' && !conversation.data.profileUsername) {
+    try {
+      const profile = await metaMessaging.getProfile(channel, from);
+      if (profile?.username || profile?.name) {
+        conversation.data.profileUsername = profile.username || profile.name;
+      }
+    } catch (err) {
+      console.error(`[flowEngine] Failed to fetch ${channel} profile for ${from} (non-fatal):`, err.message);
+    }
+  }
+
+  // Human takeover (Conversations inbox in the Admin Panel): a human agent
+  // has taken this specific chat over, so the bot must stay completely
+  // silent here - no auto-reply, no state-machine progression - until they
+  // toggle it back off. The message is still logged/saved above so it shows
+  // up live in the inbox either way.
+  if (conversation.human_takeover) {
+    save(conversation);
+    return { contactId, reply: null, stage: conversation.stage };
+  }
+
+  const knowledge = getKnowledge();
+  let reply;
+
+  if (await isAbusive(text)) {
+    reply = `${messages.abusiveRedirect()}\n\n${currentMenuText(conversation)}`;
+  } else {
+    reply = await routeMessage(conversation, knowledge, { text, media });
+    if (wasReset && conversation.application_completed && conversation.completed_city) {
+      reply = `${messages.welcomeBackPrefix(conversation.completed_city)}${reply}`;
+    }
+  }
+
+  // State must be persisted before the reply is sent, per spec Section 7,
+  // so a crash between save and send never loses conversation progress.
+  save(conversation);
+
+  let waMessageId = null;
+  if (channel === 'whatsapp') {
+    const interactive = buildWhatsAppInteractive(conversation, knowledge, reply);
+    let result;
+    if (interactive?.buttons) {
+      result = await whatsapp.sendInteractiveButtons(officeCity, from, interactive.buttons);
+    } else if (interactive?.list) {
+      result = await whatsapp.sendInteractiveList(officeCity, from, interactive.list);
+    } else {
+      result = await whatsapp.sendText(officeCity, from, reply);
+    }
+    waMessageId = result?.messages?.[0]?.id || null;
+  } else {
+    await metaMessaging.sendText(channel, from, reply);
+  }
+  logMessage({ office: logOffice, phone: contactId, direction: 'out', message: reply, waMessageId });
+
+  return { contactId, reply, stage: conversation.stage };
+}
+
+module.exports = { handleIncomingMessage };

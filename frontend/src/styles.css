@@ -1,0 +1,753 @@
+:root {
+  --sidebar-bg: #10131c;
+  --sidebar-bg-active: #e8a83c;
+  --sidebar-text: #aab0c2;
+  --sidebar-text-active: #171923;
+  --sidebar-border: #1f2330;
+
+  --bg: #f4f5f8;
+  --card-bg: #ffffff;
+  --border: #e7e9ee;
+  --text: #14161f;
+  --text-muted: #6b7280;
+
+  --accent: #e8a83c;
+  --accent-dark: #cf9126;
+  --accent-soft: #fbead0;
+
+  --success: #16a34a;
+  --success-soft: #dcfce7;
+  --danger: #dc2626;
+  --danger-soft: #fee2e2;
+
+  --radius: 12px;
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  background: var(--bg);
+  color: var(--text);
+}
+
+/* --- App shell: dark sidebar + light content, matching the reference layout --- */
+
+.app-layout {
+  display: flex;
+  min-height: 100vh;
+}
+
+.sidebar {
+  width: 250px;
+  flex-shrink: 0;
+  background: var(--sidebar-bg);
+  color: var(--sidebar-text);
+  display: flex;
+  flex-direction: column;
+  padding: 20px 0;
+}
+
+.sidebar-logo {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0 20px 20px;
+  border-bottom: 1px solid var(--sidebar-border);
+  margin-bottom: 12px;
+}
+
+.sidebar-logo-mark {
+  width: 40px;
+  height: 40px;
+  object-fit: contain;
+  flex-shrink: 0;
+}
+
+.sidebar-logo-text {
+  line-height: 1.15;
+}
+
+.sidebar-logo-text .brand {
+  font-weight: 700;
+  color: #fff;
+  font-size: 0.95rem;
+}
+
+.sidebar-logo-text .brand span {
+  color: var(--accent);
+}
+
+.sidebar-logo-text .tagline {
+  font-size: 0.65rem;
+  letter-spacing: 0.06em;
+  color: var(--accent);
+  text-transform: uppercase;
+}
+
+.sidebar-nav {
+  flex: 1;
+  padding: 0 12px;
+}
+
+.nav-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 10px 12px;
+  margin-bottom: 4px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--sidebar-text);
+  font-size: 0.85rem;
+  font-weight: 500;
+  cursor: pointer;
+  text-align: left;
+  user-select: none;
+  transition: background 0.12s ease, transform 0.12s ease, box-shadow 0.12s ease;
+}
+
+/* Long-press-armed and actively being dragged (see App.jsx DraggableNav) -
+   lifts slightly off the list with a shadow/scale so it reads as "picked up",
+   distinct from the plain hover state. */
+.nav-item.dragging {
+  cursor: grabbing;
+  transform: scale(1.03);
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35);
+  background: #1a1f2e;
+  color: #fff;
+  z-index: 2;
+  position: relative;
+}
+
+.nav-item .icon-wrap {
+  display: flex;
+  color: var(--accent);
+}
+
+.nav-item:hover {
+  background: #1a1f2e;
+  color: #fff;
+}
+
+.nav-item.active {
+  background: var(--sidebar-bg-active);
+  color: var(--sidebar-text-active);
+  font-weight: 700;
+}
+
+.nav-item.active .icon-wrap {
+  color: var(--sidebar-text-active);
+}
+
+.nav-badge {
+  margin-left: auto;
+  font-size: 0.6rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: rgba(232, 168, 60, 0.18);
+  color: var(--accent);
+  backdrop-filter: blur(6px) saturate(160%);
+  -webkit-backdrop-filter: blur(6px) saturate(160%);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+}
+
+.nav-item.active .nav-badge {
+  background: rgba(23, 25, 35, 0.15);
+  color: var(--sidebar-text-active);
+}
+
+/* "Admin Settings" collapsible group (see App.jsx DraggableNav) - the
+   toggle button looks like a normal nav-item, plus a chevron that rotates
+   when open; children render as a smaller, indented sub-list underneath. */
+.nav-group {
+  margin-bottom: 4px;
+}
+
+.nav-group-toggle {
+  margin-bottom: 0;
+}
+
+.nav-group-chevron {
+  margin-left: auto;
+  display: flex;
+  color: var(--sidebar-text);
+  opacity: 0.7;
+  transition: transform 0.15s ease;
+}
+
+.nav-group-toggle.open .nav-group-chevron {
+  transform: rotate(180deg);
+}
+
+.nav-group-toggle.active .nav-group-chevron {
+  color: var(--sidebar-text-active);
+}
+
+.nav-subitems {
+  margin: 4px 0 4px 14px;
+  padding-left: 10px;
+  border-left: 2px solid var(--sidebar-border);
+}
+
+.nav-subitem {
+  padding: 7px 10px;
+  margin-bottom: 2px;
+  font-size: 0.78rem;
+}
+
+.sidebar-footer {
+  padding: 14px 20px 0;
+  border-top: 1px solid var(--sidebar-border);
+  margin-top: 12px;
+  font-size: 0.78rem;
+}
+
+.sidebar-status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: #fff;
+  font-weight: 600;
+}
+
+.status-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--success);
+  box-shadow: 0 0 0 3px rgba(22, 163, 74, 0.25);
+}
+
+.status-dot.offline {
+  background: var(--danger);
+  box-shadow: 0 0 0 3px rgba(220, 38, 38, 0.25);
+}
+
+.sidebar-footer .muted-line {
+  color: var(--sidebar-text);
+  margin-top: 2px;
+}
+
+.sidebar-signout {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  background: none;
+  border: none;
+  color: var(--sidebar-text);
+  font-size: 0.78rem;
+  cursor: pointer;
+  padding: 10px 20px 0;
+  margin-top: 6px;
+}
+
+.sidebar-signout:hover { color: #fff; }
+
+/* --- Main content --- */
+
+.main-column {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.top-banner {
+  background: var(--success);
+  color: #fff;
+  font-size: 0.78rem;
+  font-weight: 600;
+  padding: 8px 24px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.top-banner.offline {
+  background: var(--danger);
+}
+
+.top-banner-pill {
+  background: rgba(0, 0, 0, 0.25);
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-size: 0.68rem;
+  letter-spacing: 0.03em;
+  white-space: nowrap;
+}
+
+.content {
+  padding: 24px 28px 64px;
+  max-width: 1180px;
+  width: 100%;
+  margin: 0 auto;
+}
+
+/* Conversations/Leads/CV Database need more horizontal room than the
+   standard content width allows (wide chat panes / many table columns) -
+   other tabs are unaffected. No fixed cap, just fills whatever width the
+   viewport actually has past the sidebar. */
+.content-wide {
+  max-width: none;
+}
+
+/* A candidate-initiated "Interact with HR" request, until someone opens the
+   chat - deliberately more attention-grabbing than the plain HUMAN badge. */
+@keyframes escalation-pulse {
+  0%, 100% { background-color: var(--danger-soft); }
+  50% { background-color: transparent; }
+}
+.escalation-pulse {
+  animation: escalation-pulse 1.6s ease-in-out infinite;
+}
+
+/* Sidebar "you have unread messages" badge (Conversations / Social Media
+   Chats nav items) - a distinct concept from escalation-pulse above (that's
+   "asked for HR and not yet replied to"; this is just "new message, not yet
+   opened") so it gets its own animation rather than reusing that one. */
+@keyframes unread-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.4; }
+}
+.nav-badge.unread-badge {
+  background: color-mix(in srgb, var(--danger) 65%, transparent);
+  color: #fff;
+  border-color: rgba(255, 255, 255, 0.3);
+  animation: unread-pulse 1.2s ease-in-out infinite;
+}
+
+.content-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 20px;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+
+.content-header h1 {
+  font-size: 1.4rem;
+  margin: 0;
+  color: var(--text);
+}
+
+.content-header p {
+  margin: 4px 0 0;
+  color: var(--text-muted);
+  font-size: 0.88rem;
+}
+
+/* --- Cards --- */
+
+.card {
+  background: var(--card-bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 20px;
+  margin-bottom: 16px;
+  box-shadow: 0 1px 2px rgba(16, 19, 28, 0.03);
+}
+
+.card h2 {
+  margin-top: 0;
+  font-size: 1.05rem;
+}
+
+.card h3 {
+  font-size: 0.95rem;
+  margin: 0 0 12px;
+}
+
+.grid-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  gap: 16px;
+}
+
+/* --- Stat tiles (Dashboard overview) --- */
+
+.stat-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 16px;
+  margin-bottom: 20px;
+}
+
+.stat-tile {
+  background: var(--card-bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 18px 20px;
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+}
+
+.stat-tile .stat-label {
+  font-size: 0.7rem;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+.stat-tile .stat-value {
+  font-size: 1.9rem;
+  font-weight: 700;
+  margin: 6px 0 4px;
+  color: var(--text);
+}
+
+.stat-tile .stat-sub {
+  font-size: 0.75rem;
+  color: var(--text-muted);
+}
+
+.stat-icon {
+  width: 38px;
+  height: 38px;
+  border-radius: 10px;
+  background: var(--accent-soft);
+  color: var(--accent-dark);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.progress-track {
+  height: 6px;
+  border-radius: 999px;
+  background: #eef0f4;
+  overflow: hidden;
+  margin-top: 6px;
+}
+
+.progress-fill {
+  height: 100%;
+  background: var(--accent);
+  border-radius: 999px;
+}
+
+.office-mini-card {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 16px;
+}
+
+.office-mini-card h4 {
+  margin: 0;
+  font-size: 0.95rem;
+}
+
+.office-mini-card .office-phone {
+  font-size: 0.78rem;
+  color: var(--text-muted);
+  margin: 2px 0 12px;
+}
+
+.office-mini-stat-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  font-size: 0.78rem;
+  color: var(--text-muted);
+  margin-top: 10px;
+}
+
+.office-mini-stat-row strong {
+  color: var(--text);
+  font-size: 0.95rem;
+}
+
+/* --- Forms --- */
+
+label {
+  display: block;
+  font-size: 0.8rem;
+  color: var(--text-muted);
+  margin: 10px 0 4px;
+}
+
+input[type="text"], input[type="password"], input[type="number"], textarea, select {
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font-size: 0.9rem;
+  background: #fff;
+  color: var(--text);
+}
+
+textarea { resize: vertical; }
+
+/* Glassmorphism on every button app-wide: translucent fill + backdrop blur
+   + a light inner highlight + soft shadow, instead of a flat solid color.
+   Works over both the light content area and the dark sidebar (buttons only
+   ever appear on the light side today, but color-mix keeps this resilient
+   either way since it blends with whatever's behind it rather than assuming
+   a fixed backdrop). */
+button {
+  cursor: pointer;
+  border: 1px solid rgba(255, 255, 255, 0.35);
+  border-radius: 7px;
+  padding: 8px 14px;
+  font-size: 0.85rem;
+  font-weight: 600;
+  background: color-mix(in srgb, var(--accent) 78%, transparent);
+  color: var(--sidebar-text-active);
+  backdrop-filter: blur(10px) saturate(160%);
+  -webkit-backdrop-filter: blur(10px) saturate(160%);
+  box-shadow: 0 2px 10px rgba(20, 22, 31, 0.14), inset 0 1px 0 rgba(255, 255, 255, 0.25);
+  transition: background 0.15s ease, box-shadow 0.15s ease, transform 0.08s ease;
+}
+
+button:hover {
+  background: color-mix(in srgb, var(--accent-dark) 85%, transparent);
+  box-shadow: 0 4px 16px rgba(20, 22, 31, 0.18), inset 0 1px 0 rgba(255, 255, 255, 0.3);
+}
+
+button:active { transform: translateY(1px); }
+
+button.secondary {
+  background: color-mix(in srgb, #eef1f5 55%, transparent);
+  color: var(--text);
+  border: 1px solid rgba(20, 22, 31, 0.08);
+}
+
+button.secondary:hover { background: color-mix(in srgb, #e2e6ec 70%, transparent); }
+
+button:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+  box-shadow: none;
+  transform: none;
+}
+
+.button-row {
+  display: flex;
+  gap: 8px;
+  margin-top: 12px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+
+/* Assign Roles' permission checkboxes (RolesManager.jsx) */
+.checkbox-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+  gap: 6px;
+  margin-top: 6px;
+}
+.checkbox-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: normal;
+  font-size: 14px;
+  cursor: pointer;
+}
+.checkbox-row input[type="checkbox"] {
+  width: auto;
+  margin: 0;
+}
+
+/* Glassmorphism on every badge app-wide, same treatment as buttons above -
+   a translucent fill (per-variant color, blended via color-mix) plus a
+   backdrop blur, subtle border, and soft shadow shared by all variants. */
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  font-size: 0.75rem;
+  font-weight: 600;
+  backdrop-filter: blur(6px) saturate(160%);
+  -webkit-backdrop-filter: blur(6px) saturate(160%);
+  border: 1px solid rgba(255, 255, 255, 0.3);
+  box-shadow: 0 1px 4px rgba(20, 22, 31, 0.08);
+}
+
+.badge.success { background: color-mix(in srgb, var(--success-soft) 70%, transparent); color: var(--success); }
+.badge.error { background: color-mix(in srgb, var(--danger-soft) 70%, transparent); color: var(--danger); }
+.badge.neutral { background: color-mix(in srgb, #f1f3f6 65%, transparent); color: var(--text-muted); }
+/* Channel badges (Conversations/Social Media Chats rows) - each platform's
+   own brand color, so an IG chat and an FB chat are visually distinct at a
+   glance, not just by the letters. */
+.badge.messenger { background: color-mix(in srgb, #1877f2 80%, transparent); color: #fff; }
+.badge.instagram {
+  background: linear-gradient(
+    45deg,
+    color-mix(in srgb, #f09433 82%, transparent),
+    color-mix(in srgb, #e6683c 82%, transparent),
+    color-mix(in srgb, #dc2743 82%, transparent),
+    color-mix(in srgb, #cc2366 82%, transparent),
+    color-mix(in srgb, #bc1888 82%, transparent)
+  );
+  color: #fff;
+}
+
+.status-line {
+  font-size: 0.8rem;
+  margin-top: 8px;
+}
+
+.status-line.success { color: var(--success); }
+.status-line.error { color: var(--danger); }
+
+.webhook-url-box {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.webhook-url-box code {
+  flex: 1;
+  background: #f1f3f6;
+  padding: 8px 10px;
+  border-radius: 6px;
+  font-size: 0.82rem;
+  overflow-x: auto;
+  white-space: nowrap;
+}
+
+table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.85rem;
+}
+
+th, td {
+  text-align: left;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border);
+  white-space: nowrap;
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+th { color: var(--text-muted); font-weight: 600; font-size: 0.75rem; text-transform: uppercase; }
+
+.table-scroll { overflow-x: auto; }
+
+.login-page {
+  position: relative;
+  min-height: 100vh;
+  width: 100%;
+  overflow: hidden;
+}
+
+/* A large, slowly spinning/floating copy of the logo behind the login card -
+   purely decorative (aria-hidden, no pointer events). Fixed positioning
+   means it (and its black background) fill the whole viewport edge-to-edge
+   regardless of where Login.jsx happens to be nested inside App.jsx's own
+   padded/centered content column - deliberately black regardless of the
+   dashboard's own light/dark theme, so the logo pops clearly against it. */
+.login-bg-logo {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+  overflow: hidden;
+  z-index: 0;
+  background: #000;
+}
+
+/* Stays put in the exact center of the page - only rotates in place, no
+   floating/drifting, per explicit instruction. */
+.login-bg-logo-float {
+}
+
+.login-bg-logo img {
+  width: min(85vw, 980px);
+  max-width: 96vw;
+  opacity: 0.55;
+  /* The source file is a modest 512x240 PNG - stretched this large it can
+     only ever look as sharp as that native resolution allows, but a small
+     contrast/saturation boost helps it read as punchier and less washed-out
+     at this size (CSS can't add real detail, this is just perceptual). */
+  filter: contrast(1.15) saturate(1.15);
+  animation: login-logo-spin 16s linear infinite;
+}
+
+@keyframes login-logo-spin {
+  0% { transform: perspective(1000px) rotateY(0deg) rotateX(6deg); }
+  100% { transform: perspective(1000px) rotateY(360deg) rotateX(6deg); }
+}
+
+.login-shell {
+  position: relative;
+  z-index: 1;
+  max-width: 360px;
+  margin: 80px auto;
+}
+
+/* Glassmorphism - a frosted, translucent pane over the black background/
+   logo, scoped to the login card specifically (not the shared .card class
+   used everywhere else in the dashboard). Text/inputs need their own
+   light-on-dark treatment here since the glass shows the black page through
+   it, unlike the opaque white .card everywhere else. */
+.login-shell .card {
+  background: rgba(255, 255, 255, 0.1);
+  backdrop-filter: blur(20px) saturate(140%);
+  -webkit-backdrop-filter: blur(20px) saturate(140%);
+  border: 1px solid rgba(255, 255, 255, 0.25);
+  box-shadow: 0 8px 40px rgba(0, 0, 0, 0.5);
+}
+
+.login-shell .card h2,
+.login-shell .card label {
+  color: #fff;
+}
+
+.login-shell .card p.muted {
+  color: rgba(255, 255, 255, 0.75);
+}
+
+.login-shell .card input[type='text'],
+.login-shell .card input[type='password'] {
+  background: rgba(255, 255, 255, 0.12);
+  border: 1px solid rgba(255, 255, 255, 0.3);
+  color: #fff;
+}
+
+.login-shell .card input[type='text']::placeholder,
+.login-shell .card input[type='password']::placeholder {
+  color: rgba(255, 255, 255, 0.5);
+}
+
+.notice {
+  background: #fef9c3;
+  border: 1px solid #fde68a;
+  border-radius: 8px;
+  padding: 12px 14px;
+  font-size: 0.85rem;
+  color: #713f12;
+  margin-bottom: 16px;
+}
+
+.muted { color: var(--text-muted); font-size: 0.82rem; }
+
+.field-row {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 0 16px;
+}
+
+@media (max-width: 760px) {
+  .app-layout { flex-direction: column; }
+  .sidebar { width: 100%; }
+  .sidebar-nav { display: flex; flex-wrap: wrap; padding: 0 8px; }
+  .nav-item { width: auto; }
+}
