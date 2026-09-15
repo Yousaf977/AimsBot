@@ -40,6 +40,19 @@ async function buildInterviewsWorkbook(leads, { officeLabel, dateLabel }) {
   sheet.getRow(1).font = { bold: true };
 
   for (const lead of leads) {
+    let outcomeLabel = '';
+    if (lead.interview_outcome) {
+      try {
+        // Try to parse as JSON array (new format - multiple outcomes)
+        const outcomes = JSON.parse(lead.interview_outcome);
+        if (Array.isArray(outcomes)) {
+          outcomeLabel = outcomes.map((o) => OUTCOME_LABELS[o] || o).join(', ');
+        }
+      } catch {
+        // Fall back to single string (old format)
+        outcomeLabel = OUTCOME_LABELS[lead.interview_outcome] || lead.interview_outcome;
+      }
+    }
     sheet.addRow({
       interviewTime: formatTime(lead.interview_date),
       name: lead.name || '',
@@ -49,7 +62,7 @@ async function buildInterviewsWorkbook(leads, { officeLabel, dateLabel }) {
       jobAppliedFor: lead.job_applied_for || '',
       sourceOffice: lead.source_office || '',
       channel: lead.channel || 'whatsapp',
-      outcome: OUTCOME_LABELS[lead.interview_outcome] || '',
+      outcome: outcomeLabel,
     });
   }
 

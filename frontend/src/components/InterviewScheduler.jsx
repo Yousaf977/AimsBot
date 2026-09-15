@@ -96,6 +96,17 @@ export default function InterviewScheduler({ session }) {
   // cascades to remove the matching lead too (see services/leads.js
   // deleteLeadsByPhone) - disappears from this view on its own, without
   // needing a manual tab switch/refresh.
+  //
+  // Outcomes are read straight from each lead's own interview_outcome
+  // field (see parseOutcomes below) rather than a separate multi-select
+  // Map kept alongside it - a second copy of the same data went stale
+  // whenever this 5-second poll landed mid-save (real network latency on
+  // the live site, near-instant on localhost, which is why this never
+  // showed up there): the poll would blank the copy before an in-flight
+  // PATCH had a chance to land, erasing a selection the user had just
+  // made. Reading interview_outcome directly means there's only one
+  // source of truth, and setOutcome's optimistic update to it already
+  // keeps the UI responsive without a second copy to desync.
   useEffect(() => {
     let cancelled = false;
     function load(isFirstLoad) {
@@ -156,11 +167,12 @@ export default function InterviewScheduler({ session }) {
     }
   }, [interviews, selectedLead]);
 
-  async function setOutcome(lead, outcome) {
+  async function setOutcome(lead, outcomes) {
     try {
-      await apiFetch(`/admin/leads/${lead.id}/interview-outcome`, { method: 'PATCH', body: JSON.stringify({ outcome }) });
-      setInterviews((prev) => prev.map((l) => (l.id === lead.id ? { ...l, interview_outcome: outcome } : l)));
-      setSelectedLead((prev) => (prev && prev.id === lead.id ? { ...prev, interview_outcome: outcome } : prev));
+      await apiFetch(`/admin/leads/${lead.id}/interview-outcome`, { method: 'PATCH', body: JSON.stringify({ outcomes: outcomes || null }) });
+      const storedOutcomes = outcomes ? JSON.stringify(outcomes) : null;
+      setInterviews((prev) => prev.map((l) => (l.id === lead.id ? { ...l, interview_outcome: storedOutcomes } : l)));
+      setSelectedLead((prev) => (prev && prev.id === lead.id ? { ...prev, interview_outcome: storedOutcomes } : prev));
     } catch (err) {
       setError(err.message);
     }
@@ -233,27 +245,69 @@ export default function InterviewScheduler({ session }) {
               {selectedDay ? selectedDay.toLocaleDateString('en-US', { weekday: 'long', month: 'long', day: 'numeric' }) : 'Select a day'}
             </h4>
             {dayLeads.length === 0 && <p className="muted">No interviews scheduled this day.</p>}
-            {dayLeads.map((lead) => (
-              <div
-                key={lead.id}
-                style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '8px 0', borderBottom: '1px solid var(--border)' }}
-              >
-                <div>
-                  <strong style={{ cursor: 'pointer' }} onClick={() => setSelectedLead(lead)}>{lead.name || lead.phone}</strong>
-                  <div className="muted" style={{ fontSize: 12 }}>{lead.living_city} · {lead.job_applied_for}</div>
-                </div>
-                <select
-                  value={lead.interview_outcome || ''}
-                  onChange={(e) => setOutcome(lead, e.target.value || null)}
-                  onClick={(e) => e.stopPropagation()}
-                  style={{ fontSize: 12.5 }}
+            {dayLeads.map((lead) => {
+              let parseOutcomes = [];
+              if (lead.interview_outcome) {
+                try {
+                  parseOutcomes = JSON.parse(lead.interview_outcome);
+                  if (!Array.isArray(parseOutcomes)) parseOutcomes = [lead.interview_outcome];
+                } catch {
+                  parseOutcomes = [lead.interview_outcome];
+                }
+              }
+              const outcomes = parseOutcomes;
+              return (
+                <div
+                  key={lead.id}
+                  style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', padding: '8px 0', borderBottom: '1px solid var(--border)', gap: 8 }}
                 >
-                  {OUTCOME_OPTIONS.map((o) => (
-                    <option key={o.value} value={o.value}>{o.label}</option>
-                  ))}
-                </select>
-              </div>
-            ))}
+                  <div style={{ flex: 1 }}>
+                    <strong style={{ cursor: 'pointer' }} onClick={() => setSelectedLead(lead)}>{lead.name || lead.phone}</strong>
+                    <div className="muted" style={{ fontSize: 12 }}>{lead.living_city} · {lead.job_applied_for}</div>
+                  </div>
+                  <div style={{ minWidth: 200, background: 'var(--accent-soft)', borderRadius: 4, padding: '6px 8px' }}>
+                    {/* Selected outcomes with remove buttons */}
+                    <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap', marginBottom: outcomes.length > 0 ? 6 : 0 }}>
+                      {outcomes.map((outcomeVal) => {
+                        const outcomeLabel = OUTCOME_OPTIONS.find((o) => o.value === outcomeVal)?.label || outcomeVal;
+                        return (
+                          <div key={outcomeVal} style={{ display: 'flex', alignItems: 'center', gap: 3, background: 'white', padding: '3px 6px', borderRadius: 2, fontSize: 12 }}>
+                            <span>{outcomeLabel}</span>
+                            <button
+                              onClick={() => {
+                                const next = outcomes.filter((o) => o !== outcomeVal);
+                                setOutcome(lead, next.length > 0 ? next : null);
+                              }}
+                              style={{ background: 'none', border: 'none', cursor: 'pointer', color: '#888', padding: 0 }}
+                            >
+                              ✕
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+
+                    {/* Add outcome button */}
+                    <select
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        if (val && !outcomes.includes(val)) {
+                          setOutcome(lead, [...outcomes, val]);
+                        }
+                        e.target.value = '';
+                      }}
+                      onClick={(e) => e.stopPropagation()}
+                      style={{ fontSize: 12.5, padding: '4px', borderRadius: 3 }}
+                    >
+                      <option value="">Add outcome...</option>
+                      {OUTCOME_OPTIONS.map((o) => (
+                        <option key={o.value} value={o.value}>{o.label}</option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+              );
+            })}
           </div>
         </div>
       )}

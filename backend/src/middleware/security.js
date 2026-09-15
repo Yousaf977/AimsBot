@@ -7,7 +7,17 @@ const helmetMiddleware = helmet({
   contentSecurityPolicy: {
     directives: {
       defaultSrc: ["'self'"],
-      scriptSrc: ["'self'"],
+      // 'unsafe-inline' is needed for the QR check-in form
+      // (routes/publicForms.js buildFormHtml) - it's a plain, self-contained
+      // HTML page with its submit handler and conditional-field logic in an
+      // inline <script> block (no build step, by design - see that file's
+      // header comment), and CSP blocks inline scripts by default regardless
+      // of 'unsafe-eval'. Without this, that whole page's JS silently never
+      // runs: no success message, no CV data ever reaching the database,
+      // yet the /api/cv-submissions endpoint itself works fine when hit
+      // directly - the failure is 100% in the browser refusing to execute
+      // the form's script, not the backend.
+      scriptSrc: ["'self'", "'unsafe-eval'", "'unsafe-inline'"],
       styleSrc: ["'self'", "'unsafe-inline'"],
       imgSrc: ["'self'", 'data:', 'https:'],
     },
@@ -34,7 +44,7 @@ const loginLimiter = rateLimit({
 // Rate limiting for API calls (moderate, per IP)
 const apiLimiter = rateLimit({
   windowMs: 60 * 1000, // 1 minute
-  max: 100, // 100 requests per minute per IP
+  max: 500, // 500 requests per minute per IP
   message: 'Too many requests, please try again later',
   standardHeaders: true,
   legacyHeaders: false,

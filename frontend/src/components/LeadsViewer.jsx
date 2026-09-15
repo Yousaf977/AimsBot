@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { apiFetch, apiDownload, saveBlob } from '../api.js';
 import Icon from './Icon.jsx';
 import { formatDateTime as formatDate } from '../timeFormat.js';
@@ -37,6 +37,47 @@ export default function LeadsViewer({ session }) {
   const [downloadingInterviews, setDownloadingInterviews] = useState(false);
   const [downloadError, setDownloadError] = useState(null);
 
+  // Two scrollable elements (the decorative top bar and the actual table
+  // body) kept in sync by mirroring scrollLeft between them - dragging
+  // either one moves the other, so the top bar acts as a real horizontal
+  // scrollbar without duplicating the table's content.
+  const topScrollRef = useRef(null);
+  const tableScrollRef = useRef(null);
+  const syncingScroll = useRef(false);
+  const [tableScrollWidth, setTableScrollWidth] = useState(1400);
+
+  function handleTopScroll() {
+    if (syncingScroll.current || !topScrollRef.current || !tableScrollRef.current) return;
+    syncingScroll.current = true;
+    tableScrollRef.current.scrollLeft = topScrollRef.current.scrollLeft;
+    syncingScroll.current = false;
+  }
+
+  function handleTableScroll() {
+    if (syncingScroll.current || !topScrollRef.current || !tableScrollRef.current) return;
+    syncingScroll.current = true;
+    topScrollRef.current.scrollLeft = tableScrollRef.current.scrollLeft;
+    syncingScroll.current = false;
+  }
+
+  // The top scrollbar is a fake/decorative element - its inner spacer div
+  // must match the real table's full scrollable width, or dragging it to
+  // its own max won't scroll the table all the way to its actual right
+  // edge (badges in Interview Outcome make each row's width vary, so this
+  // can't be a fixed number - it's re-measured whenever the rendered rows
+  // change size).
+  useEffect(() => {
+    const el = tableScrollRef.current;
+    if (!el) return;
+    function measure() {
+      setTableScrollWidth(el.scrollWidth);
+    }
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    return () => observer.disconnect();
+  });
+
   useEffect(() => {
     apiFetch('/admin/spreadsheet-link').then((data) => setSheetUrl(data.url)).catch(() => {});
   }, []);
@@ -70,10 +111,11 @@ export default function LeadsViewer({ session }) {
     };
   }, [city]);
 
-  async function setOutcome(lead, outcome) {
+  async function setOutcome(lead, outcomes) {
     try {
-      await apiFetch(`/admin/leads/${lead.id}/interview-outcome`, { method: 'PATCH', body: JSON.stringify({ outcome }) });
-      setLeads((prev) => prev.map((l) => (l.id === lead.id ? { ...l, interview_outcome: outcome } : l)));
+      await apiFetch(`/admin/leads/${lead.id}/interview-outcome`, { method: 'PATCH', body: JSON.stringify({ outcomes: outcomes || null }) });
+      const storedOutcomes = outcomes ? JSON.stringify(outcomes) : null;
+      setLeads((prev) => prev.map((l) => (l.id === lead.id ? { ...l, interview_outcome: storedOutcomes } : l)));
     } catch (err) {
       setError(err.message);
     }
@@ -188,9 +230,40 @@ export default function LeadsViewer({ session }) {
       {error && <p className="status-line error">{error}</p>}
 
       {!loading && !error && (
-        <div className="table-scroll">
-          <table>
-            <thead>
+        <div style={{ width: '100%' }}>
+          {/* Top Horizontal Scrollbar - mirrors the table's scrollLeft */}
+          <div
+            ref={topScrollRef}
+            onScroll={handleTopScroll}
+            style={{
+              width: '100%',
+              height: '14px',
+              overflowX: 'auto',
+              overflowY: 'hidden',
+              marginBottom: '4px',
+              borderRadius: '4px',
+              background: 'var(--accent-soft)',
+              cursor: 'grab'
+            }}
+          >
+            <div style={{ width: `${tableScrollWidth}px`, height: '1px' }}></div>
+          </div>
+
+          {/* Main Table Scroll Container */}
+          <div
+            ref={tableScrollRef}
+            onScroll={handleTableScroll}
+            className="table-scroll"
+            style={{
+              maxHeight: '70vh',
+              overflowY: 'scroll',
+              overflowX: 'auto',
+              position: 'relative',
+              width: '100%',
+            }}
+          >
+            <table style={{ minWidth: '1400px', width: '100%', borderCollapse: 'collapse' }}>
+            <thead style={{ position: 'sticky', top: 0, zIndex: 10, background: 'white', boxShadow: '0 2px 4px rgba(0,0,0,0.1)' }}>
               <tr>
                 <th>Updated</th>
                 <th>Name</th>
@@ -233,11 +306,57 @@ export default function LeadsViewer({ session }) {
                     )}
                   </td>
                   <td>
-                    <select value={lead.interview_outcome || ''} onChange={(e) => setOutcome(lead, e.target.value || null)}>
-                      {OUTCOME_OPTIONS.map((o) => (
-                        <option key={o.value} value={o.value}>{o.label}</option>
-                      ))}
-                    </select>
+                    {(() => {
+                      let parseOutcomes = [];
+                      if (lead.interview_outcome) {
+                        try {
+                          parseOutcomes = JSON.parse(lead.interview_outcome);
+                          if (!Array.isArray(parseOutcomes)) parseOutcomes = [lead.interview_outcome];
+                        } catch {
+                          parseOutcomes = [lead.interview_outcome];
+                        }
+                      }
+                      const outcomes = parseOutcomes;
+                      return (
+                        <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap', alignItems: 'center', minWidth: 200 }}>
+                          {/* Selected outcomes badges */}
+                          {outcomes.map((outcomeVal) => {
+                            const outcomeLabel = OUTCOME_OPTIONS.find((o) => o.value === outcomeVal)?.label || outcomeVal;
+                            return (
+                              <div key={outcomeVal} style={{ display: 'flex', alignItems: 'center', gap: 2, background: 'var(--accent-soft)', padding: '2px 4px', borderRadius: 2, fontSize: 11 }}>
+                                <span>{outcomeLabel}</span>
+                                <button
+                                  onClick={() => {
+                                    const next = outcomes.filter((o) => o !== outcomeVal);
+                                    setOutcome(lead, next.length > 0 ? next : null);
+                                  }}
+                                  style={{ background: 'none', border: 'none', cursor: 'pointer', color: '#888', padding: 0, fontSize: 10 }}
+                                >
+                                  ✕
+                                </button>
+                              </div>
+                            );
+                          })}
+
+                          {/* Add outcome dropdown */}
+                          <select
+                            onChange={(e) => {
+                              const val = e.target.value;
+                              if (val && !outcomes.includes(val)) {
+                                setOutcome(lead, [...outcomes, val]);
+                              }
+                              e.target.value = '';
+                            }}
+                            style={{ fontSize: 12, padding: '2px 4px', borderRadius: 3 }}
+                          >
+                            <option value="">+</option>
+                            {OUTCOME_OPTIONS.map((o) => (
+                              <option key={o.value} value={o.value}>{o.label}</option>
+                            ))}
+                          </select>
+                        </div>
+                      );
+                    })()}
                   </td>
                   {isAdmin && (
                     <td>
@@ -255,6 +374,7 @@ export default function LeadsViewer({ session }) {
               ))}
             </tbody>
           </table>
+          </div>
         </div>
       )}
     </div>

@@ -246,14 +246,38 @@ function setInterviewDone(id, done) {
 // into the Notes column per explicit instruction. A Sheets hiccup is logged
 // but never thrown - the dashboard's own record of the decision must not be
 // blocked by a transient Sheets/network issue.
-async function setInterviewOutcome(id, outcome) {
-  const normalized = VALID_OUTCOMES.includes(outcome) ? outcome : null;
+async function setInterviewOutcome(id, outcomes) {
+  // Handle both legacy single outcome and new array of outcomes
+  let normalized = null;
+  if (outcomes) {
+    if (Array.isArray(outcomes)) {
+      // Validate all outcomes and store as JSON array
+      const valid = outcomes.filter((o) => VALID_OUTCOMES.includes(o));
+      normalized = valid.length > 0 ? JSON.stringify(valid) : null;
+    } else if (typeof outcomes === 'string' && VALID_OUTCOMES.includes(outcomes)) {
+      // Legacy single outcome - store as JSON array with one element
+      normalized = JSON.stringify([outcomes]);
+    }
+  }
+
   const lead = db.prepare('SELECT * FROM leads WHERE id = ?').get(id);
   if (!lead) throw new Error('Lead not found.');
 
   db.prepare('UPDATE leads SET interview_outcome = ?, updated_at = ? WHERE id = ?').run(normalized, Date.now(), id);
 
   try {
+    // Format outcomes for Notes column: comma-separated labels
+    let outcomeNotes = null;
+    if (normalized) {
+      try {
+        const outcomesArray = JSON.parse(normalized);
+        const labels = outcomesArray.map((o) => OUTCOME_LABELS[o] || o);
+        outcomeNotes = labels.join(', ');
+      } catch {
+        outcomeNotes = null;
+      }
+    }
+
     const result = await googleSheets.upsertLeadRow(lead.living_city, {
       dateTime: formatSheetDateTime(new Date(lead.created_at)),
       name: lead.name,
@@ -264,7 +288,7 @@ async function setInterviewOutcome(id, outcome) {
       jobAppliedFor: lead.job_applied_for,
       sourceOffice: lead.source_office,
       channel: lead.channel,
-      notes: composeNotesWithOutcome(lead.notes, OUTCOME_LABELS[normalized] || null),
+      notes: composeNotesWithOutcome(lead.notes, outcomeNotes),
       interviewDate: lead.interview_date,
     });
     if (result?.rowNumber) {

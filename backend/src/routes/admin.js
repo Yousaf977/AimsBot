@@ -267,13 +267,30 @@ router.patch('/leads/:id/interview-done', requireSection('interviews'), (req, re
 });
 
 // Scheduled Interviews tab's outcome dropdown - replaces the done/not-done
-// checkbox above. `outcome` is null or one of leadsService.VALID_OUTCOMES;
-// anything else is rejected with a 400 rather than silently coerced.
+// checkbox above. `outcomes` is an array of valid outcome codes, or null.
+// Multiple outcomes are stored as JSON array for multi-select support.
 router.patch('/leads/:id/interview-outcome', requireSection('interviews'), async (req, res) => {
-  const outcome = req.body?.outcome ?? null;
-  if (outcome !== null && !leadsService.VALID_OUTCOMES.includes(outcome)) {
-    return res.status(400).json({ error: `outcome must be null or one of: ${leadsService.VALID_OUTCOMES.join(', ')}.` });
+  const outcomes = req.body?.outcomes ?? null;
+
+  // Accept both legacy single-outcome format and new array format
+  let outcomesArray = null;
+  if (outcomes !== null) {
+    if (Array.isArray(outcomes)) {
+      outcomesArray = outcomes;
+    } else if (typeof outcomes === 'string') {
+      outcomesArray = [outcomes];
+    } else {
+      return res.status(400).json({ error: 'outcomes must be null or an array of outcome codes.' });
+    }
+
+    // Validate all outcomes
+    for (const outcome of outcomesArray) {
+      if (!leadsService.VALID_OUTCOMES.includes(outcome)) {
+        return res.status(400).json({ error: `outcome must be null or one of: ${leadsService.VALID_OUTCOMES.join(', ')}.` });
+      }
+    }
   }
+
   const lead = db.prepare('SELECT living_city FROM leads WHERE id = ?').get(req.params.id);
   if (!lead) return res.status(404).json({ error: 'Lead not found.' });
   if (req.adminRole === 'office' && lead.living_city !== req.adminOffice) {
@@ -282,7 +299,8 @@ router.patch('/leads/:id/interview-outcome', requireSection('interviews'), async
   if (req.adminRole === 'restricted_admin' && !req.adminOffices.includes(lead.living_city)) {
     return res.status(404).json({ error: 'Lead not found.' });
   }
-  await leadsService.setInterviewOutcome(req.params.id, outcome);
+
+  await leadsService.setInterviewOutcome(req.params.id, outcomes);
   res.json({ ok: true });
 });
 

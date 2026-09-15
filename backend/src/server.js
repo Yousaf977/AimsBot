@@ -1,3 +1,21 @@
+// Every business rule in this app (3 PM shift start, Sunday/first-Saturday
+// office-closed days, "today" for the interview calendar, etc. - see
+// utils/dates.js, conversation/flowEngine.js) is written in plain
+// new Date()/.getHours()/.getDay()/.getDate() terms, assuming Pakistan wall-
+// clock time - correct on a developer's own PC, but a VPS almost always
+// runs its system clock in UTC. Without this, a candidate messaging at (say)
+// 7:30 PM Pakistan time - clearly after the 3 PM shift start - would get
+// read as 2:30 PM (still before 3 PM) on a UTC server and wrongly booked for
+// TODAY instead of tomorrow; the same mismatch pushes some interview_date
+// values ~5 hours across a UTC/PKT day boundary, which is what produced this
+// app's actual observed bug: extra interviews (and even a Sunday) appearing
+// on the wrong day of the Scheduled Interviews calendar. Setting this here,
+// as the very first thing the process does before any other module can
+// construct a Date, makes every plain Date call in the whole backend behave
+// as if the server's own clock were already in Pakistan - so no other file
+// needs converting, and no stored timestamp gets corrupted by a partial fix.
+process.env.TZ = 'Asia/Karachi';
+
 require('dotenv').config();
 const path = require('path');
 const http = require('http');
@@ -58,6 +76,18 @@ app.use('/api/google-oauth', googleOAuthPublicRouter);
 // this relies on an unguessable id instead of a login (see routes/media.js).
 app.use('/api/media', mediaRouter);
 
+// Every admin API response - most importantly the Leads/Scheduled
+// Interviews 5-second polls (LeadsViewer.jsx, InterviewScheduler.jsx) -
+// must never be served from the browser's HTTP cache. Express's default
+// weak ETag alone isn't enough of a guarantee: on a real network (unlike
+// localhost) a browser can still reuse a cached response heuristically
+// with no explicit Cache-Control present, which looks exactly like a
+// just-saved interview outcome "getting erased" a few seconds later, even
+// though the database was updated correctly the whole time.
+app.use('/api/admin', (req, res, next) => {
+  res.set('Cache-Control', 'no-store');
+  next();
+});
 app.use('/api/admin', adminAuth, adminRouter);
 
 // Tardy Points Policy module - the per-office local sync agent pushes here
@@ -75,11 +105,27 @@ app.get('/api/health', (req, res) => res.json({ ok: true, service: 'aimsbot-back
 // form, never any hint of the login/dashboard).
 app.use(publicFormsRouter);
 
-// Serve the built React admin dashboard in production, if present.
+// Serve the built React admin dashboard in production, if present. The
+// hashed asset files (assets/index-<hash>.js/css) can be cached forever -
+// their URL itself changes whenever the content does, via express.static's
+// own default. index.html is the one file that must NEVER be cached by the
+// browser even briefly: it's what names which hashed bundle to load, so a
+// stale cached copy of it would keep pointing at an old, already-replaced
+// bundle after every future deploy - explicit no-store here removes any
+// doubt, on top of (not instead of) express.static's default revalidation.
 const frontendDist = path.join(__dirname, '..', '..', 'frontend', 'dist');
-app.use(express.static(frontendDist));
+// index: false - without this, express.static serves its own cached copy of
+// index.html directly for any directory-style request (including '/') and
+// the no-store override below never even runs; disabling its auto-index
+// forces every such request through the catch-all instead, where it's
+// re-sent explicitly with the correct header every time. Hashed asset files
+// (assets/*.js, *.css) are unaffected - they're requested by their exact
+// filename, not as a directory index, so express.static still serves those
+// directly and can still cache them as aggressively as it likes.
+app.use(express.static(frontendDist, { index: false }));
 app.get('*', (req, res, next) => {
   if (req.path.startsWith('/api/')) return next();
+  res.set('Cache-Control', 'no-store');
   res.sendFile(path.join(frontendDist, 'index.html'), (err) => {
     if (err) next();
   });

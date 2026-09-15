@@ -14,7 +14,7 @@
 // actually open. This keeps every candidate from the same overnight wave on
 // one shared interview day, rather than splitting them across days just
 // because some messaged a few minutes either side of midnight.
-const SHIFT_START_HOUR = 15; // 3 PM
+const SHIFT_START_HOUR = 15; // 3 PM, Pakistan time
 
 // "First Saturday of the month" = any Saturday whose day-of-month is 1-7 -
 // there can only ever be one such Saturday per month.
