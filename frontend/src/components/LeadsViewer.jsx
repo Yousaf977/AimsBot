@@ -266,6 +266,7 @@ export default function LeadsViewer({ session }) {
             <thead style={{ position: 'sticky', top: 0, zIndex: 10, background: 'white', boxShadow: '0 2px 4px rgba(0,0,0,0.1)' }}>
               <tr>
                 <th>Updated</th>
+                <th>Interview Date</th>
                 <th>Name</th>
                 <th>Phone</th>
                 <th>Email</th>
@@ -281,7 +282,7 @@ export default function LeadsViewer({ session }) {
             <tbody>
               {displayedLeads.length === 0 && (
                 <tr>
-                  <td colSpan={isAdmin ? 11 : 10} className="muted">
+                  <td colSpan={isAdmin ? 12 : 11} className="muted">
                     {filterByDate ? 'No interviews scheduled for this day.' : 'No leads yet.'}
                   </td>
                 </tr>
@@ -289,6 +290,7 @@ export default function LeadsViewer({ session }) {
               {displayedLeads.map((lead) => (
                 <tr key={lead.id}>
                   <td>{formatDate(lead.updated_at)}</td>
+                  <td>{lead.interview_date ? formatDate(lead.interview_date) : <span className="muted">Not scheduled</span>}</td>
                   <td>{lead.name}</td>
                   <td>
                     <a href={`tel:${lead.phone}`} title="Call this candidate">📞 {lead.phone}</a>
