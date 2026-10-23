@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { apiFetch } from '../api.js';
+import SecondaryNumberRow from './SecondaryNumberRow.jsx';
 
 export default function OfficeCard({ office, onChanged }) {
   const [phoneNumberId, setPhoneNumberId] = useState(office.phoneNumberId || '');
@@ -15,6 +16,12 @@ export default function OfficeCard({ office, onChanged }) {
   const [wabaStatusMsg, setWabaStatusMsg] = useState(null);
   const [callingStatusMsg, setCallingStatusMsg] = useState(null);
   const [botStatusMsg, setBotStatusMsg] = useState(null);
+  const [newPhoneNumberId, setNewPhoneNumberId] = useState('');
+  const [newAccessToken, setNewAccessToken] = useState('');
+  const [newLabel, setNewLabel] = useState('');
+  const [newWabaId, setNewWabaId] = useState('');
+  const [addingSecondary, setAddingSecondary] = useState(false);
+  const [addSecondaryMsg, setAddSecondaryMsg] = useState(null);
 
   async function handleSave() {
     setSaving(true);
@@ -130,6 +137,32 @@ export default function OfficeCard({ office, onChanged }) {
     }
   }
 
+  async function handleAddSecondary() {
+    setAddingSecondary(true);
+    setAddSecondaryMsg(null);
+    try {
+      await apiFetch(`/admin/offices/${office.city}/secondary-numbers`, {
+        method: 'POST',
+        body: JSON.stringify({
+          phoneNumberId: newPhoneNumberId,
+          accessToken: newAccessToken,
+          label: newLabel,
+          wabaId: newWabaId,
+        }),
+      });
+      setNewPhoneNumberId('');
+      setNewAccessToken('');
+      setNewLabel('');
+      setNewWabaId('');
+      setAddSecondaryMsg({ ok: true, text: `Connected - this number now also routes to ${office.city}.` });
+      onChanged();
+    } catch (err) {
+      setAddSecondaryMsg({ ok: false, text: err.message });
+    } finally {
+      setAddingSecondary(false);
+    }
+  }
+
   return (
     <div className="card">
       <div className="button-row" style={{ marginTop: 0, justifyContent: 'space-between' }}>
@@ -210,6 +243,44 @@ export default function OfficeCard({ office, onChanged }) {
       {callingStatusMsg && (
         <p className={`status-line ${callingStatusMsg.ok ? 'success' : 'error'}`}>{callingStatusMsg.text}</p>
       )}
+
+      <label style={{ marginTop: 16 }}>
+        Secondary WhatsApp Numbers
+        <span className="muted"> - extra numbers that also route to {office.city}; replies always go back out via the same number the candidate messaged</span>
+      </label>
+
+      {(office.secondaryNumbers || []).map((n) => (
+        <SecondaryNumberRow key={n.phoneNumberId} city={office.city} number={n} onChanged={onChanged} />
+      ))}
+
+      <div className="card" style={{ background: 'var(--card-bg-alt, #f7f8fa)', marginTop: 10 }}>
+        <strong>+ Connect a New Number</strong>
+        <label style={{ marginTop: 8 }}>Phone Number ID</label>
+        <input type="text" value={newPhoneNumberId} onChange={(e) => setNewPhoneNumberId(e.target.value)} placeholder="e.g. 1241258305745241" />
+
+        <label>Access Token</label>
+        <input
+          type="password"
+          value={newAccessToken}
+          onChange={(e) => setNewAccessToken(e.target.value)}
+          placeholder="Paste access token (often the same one as above, if issued for the same Meta app/Business)"
+        />
+
+        <label>Label (optional)</label>
+        <input type="text" value={newLabel} onChange={(e) => setNewLabel(e.target.value)} placeholder="e.g. business name shown in WhatsApp Manager" />
+
+        <label>WhatsApp Business Account ID (optional)</label>
+        <input type="text" value={newWabaId} onChange={(e) => setNewWabaId(e.target.value)} placeholder="Needed to Subscribe App to WABA below" />
+
+        <div className="button-row">
+          <button onClick={handleAddSecondary} disabled={addingSecondary || !newPhoneNumberId || !newAccessToken}>
+            {addingSecondary ? 'Connecting…' : 'Connect Number'}
+          </button>
+        </div>
+        {addSecondaryMsg && (
+          <p className={`status-line ${addSecondaryMsg.ok ? 'success' : 'error'}`}>{addSecondaryMsg.text}</p>
+        )}
+      </div>
     </div>
   );
 }

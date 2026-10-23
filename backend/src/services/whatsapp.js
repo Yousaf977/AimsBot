@@ -15,10 +15,51 @@ function getAllOffices() {
 // `phone_number_id` in the webhook metadata - this is how we route an
 // inbound message (and its Sheet tab / office context) to the right office,
 // per spec Section 3.
+// Checks the office's own PRIMARY number first (unchanged - matches every
+// existing office exactly as before), then falls back to a SECONDARY number
+// (see db/index.js's comment on office_secondary_numbers) if the primary
+// doesn't match. A match via the secondary table returns the office's real
+// row (so bot_enabled/verified/etc. all still come from the actual office
+// config, same shape callers already expect) with two extra, non-standard
+// fields attached - _inboundPhoneNumberId/_inboundAccessToken - which ONLY
+// routes/webhook.js reads, to remember which exact number this candidate
+// messaged so every reply in that conversation goes back out the same way
+// (see conversation/flowEngine.js's use of conversation.inbound_phone_number_id).
 function getOfficeByPhoneNumberId(phoneNumberId) {
-  return db
-    .prepare('SELECT * FROM offices WHERE phone_number_id = ?')
-    .get(phoneNumberId);
+  const primary = db.prepare('SELECT * FROM offices WHERE phone_number_id = ?').get(phoneNumberId);
+  if (primary) return primary;
+
+  const secondary = db.prepare('SELECT * FROM office_secondary_numbers WHERE phone_number_id = ?').get(phoneNumberId);
+  if (!secondary) return null;
+  const office = db.prepare('SELECT * FROM offices WHERE city = ?').get(secondary.office);
+  if (!office) return null;
+  return { ...office, _inboundPhoneNumberId: secondary.phone_number_id, _inboundAccessToken: secondary.access_token };
+}
+
+// --- Secondary WhatsApp numbers (Admin Settings -> WhatsApp Numbers) -------
+function listSecondaryNumbers(city) {
+  return db.prepare('SELECT * FROM office_secondary_numbers WHERE office = ? ORDER BY added_at').all(city);
+}
+
+function addSecondaryNumber(city, { phoneNumberId, accessToken, label, wabaId }) {
+  if (!phoneNumberId || !accessToken) throw new Error('phoneNumberId and accessToken are both required.');
+  db.prepare(
+    `INSERT INTO office_secondary_numbers (phone_number_id, office, access_token, label, waba_id, added_at)
+     VALUES (?, ?, ?, ?, ?, ?)
+     ON CONFLICT(phone_number_id) DO UPDATE SET office = excluded.office, access_token = excluded.access_token, label = excluded.label, waba_id = COALESCE(excluded.waba_id, office_secondary_numbers.waba_id)`
+  ).run(phoneNumberId, city, accessToken, label || null, wabaId || null, Date.now());
+}
+
+function removeSecondaryNumber(phoneNumberId) {
+  db.prepare('DELETE FROM office_secondary_numbers WHERE phone_number_id = ?').run(phoneNumberId);
+}
+
+// Looked up fresh at SEND time (see flowEngine.js) rather than cached on the
+// conversation, same reasoning as every other read-time lookup in this app -
+// if the token is ever rotated, every conversation picks up the new one
+// immediately rather than being stuck with a stale copy.
+function getSecondaryNumber(phoneNumberId) {
+  return db.prepare('SELECT * FROM office_secondary_numbers WHERE phone_number_id = ?').get(phoneNumberId);
 }
 
 function upsertOfficeCredentials(city, { phone_number_id, access_token }) {
@@ -52,16 +93,18 @@ function setOfficeBotEnabled(city, enabled) {
 // app instead of ours, so our webhook never receives them even though the
 // Configuration page shows our URL as correctly set up. Safe to call again
 // later (e.g. after regenerating a token) - it's idempotent.
-async function subscribeAppToWaba(city) {
+async function subscribeAppToWaba(city, override) {
   const office = getOfficeByCity(city);
-  if (!office || !office.waba_id || !office.access_token) {
-    return { ok: false, error: 'Missing WhatsApp Business Account ID or access token for this office.' };
+  const wabaId = override?.wabaId || office?.waba_id;
+  const accessToken = override?.accessToken || office?.access_token;
+  if (!wabaId || !accessToken) {
+    return { ok: false, error: 'Missing WhatsApp Business Account ID or access token.' };
   }
 
   try {
-    const res = await fetch(`${GRAPH_BASE}/${office.waba_id}/subscribed_apps`, {
+    const res = await fetch(`${GRAPH_BASE}/${wabaId}/subscribed_apps`, {
       method: 'POST',
-      headers: { Authorization: `Bearer ${office.access_token}` },
+      headers: { Authorization: `Bearer ${accessToken}` },
     });
     const json = await res.json();
     if (!res.ok) {
@@ -73,18 +116,52 @@ async function subscribeAppToWaba(city) {
   }
 }
 
+// WhatsApp Embedded Signup (the "Connect your existing WhatsApp Business
+// app" QR-code flow - see whatsapp-connect.html) hands back a short-lived
+// `code`, not a usable access token. This is the one Graph call that turns
+// it into a real token, and it must happen server-side: it needs the App
+// Secret, which the public HTML page can never be trusted with. The code
+// itself expires in roughly 30 seconds, so this is called immediately by
+// the page itself (see routes/admin.js POST .../whatsapp-embedded-signup) -
+// nothing is ever relayed through chat/a person re-typing it.
+// WHATSAPP_APP_ID is not secret (it's already public in the page's own JS,
+// Meta app IDs always are) - only a safety-net fallback here in case the env
+// var is unset, matching the literal id whatsapp-connect.html was generated
+// with.
+const WHATSAPP_APP_ID = process.env.WHATSAPP_APP_ID || '1364549359077739';
+
+async function exchangeEmbeddedSignupCode(code) {
+  const appSecret = process.env.META_APP_SECRET;
+  if (!appSecret) return { ok: false, error: 'META_APP_SECRET is not set in .env on the server - cannot exchange the code.' };
+  if (!code) return { ok: false, error: 'No code was provided.' };
+
+  try {
+    const url = `${GRAPH_BASE}/oauth/access_token?client_id=${WHATSAPP_APP_ID}&client_secret=${appSecret}&code=${encodeURIComponent(code)}`;
+    const res = await fetch(url);
+    const json = await res.json();
+    if (!res.ok || !json.access_token) {
+      return { ok: false, error: json?.error?.message || `Graph API error (HTTP ${res.status})` };
+    }
+    return { ok: true, accessToken: json.access_token, expiresIn: json.expires_in || null };
+  } catch (err) {
+    return { ok: false, error: err.message };
+  }
+}
+
 // Lets the Admin Panel show which apps are currently subscribed to this
 // WABA, so it's obvious whether "Aims Chatbot" (or whatever this app is
 // named) is in the list, without needing a separate Graph API Explorer call.
-async function getWabaSubscribedApps(city) {
+async function getWabaSubscribedApps(city, override) {
   const office = getOfficeByCity(city);
-  if (!office || !office.waba_id || !office.access_token) {
-    return { ok: false, error: 'Missing WhatsApp Business Account ID or access token for this office.' };
+  const wabaId = override?.wabaId || office?.waba_id;
+  const accessToken = override?.accessToken || office?.access_token;
+  if (!wabaId || !accessToken) {
+    return { ok: false, error: 'Missing WhatsApp Business Account ID or access token.' };
   }
 
   try {
-    const res = await fetch(`${GRAPH_BASE}/${office.waba_id}/subscribed_apps`, {
-      headers: { Authorization: `Bearer ${office.access_token}` },
+    const res = await fetch(`${GRAPH_BASE}/${wabaId}/subscribed_apps`, {
+      headers: { Authorization: `Bearer ${accessToken}` },
     });
     const json = await res.json();
     if (!res.ok) {
@@ -127,16 +204,48 @@ async function verifyOfficeConnection(city) {
   }
 }
 
-async function postMessage(city, payload) {
+// Same check as verifyOfficeConnection, but for a secondary number - there's
+// no offices row to write a "verified" flag onto, so this just confirms the
+// phoneNumberId/accessToken pair is actually live and returns the verified
+// name for the Admin Panel to show, same as the primary "Test Connection".
+async function verifySecondaryNumberConnection(phoneNumberId, accessToken) {
+  if (!phoneNumberId || !accessToken) {
+    return { ok: false, error: 'Missing phoneNumberId or accessToken.' };
+  }
+  try {
+    const res = await fetch(`${GRAPH_BASE}/${phoneNumberId}`, {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    });
+    const json = await res.json();
+    if (!res.ok) {
+      return { ok: false, error: json?.error?.message || `Graph API error (HTTP ${res.status})` };
+    }
+    return { ok: true, displayName: json.verified_name || json.display_phone_number || phoneNumberId, raw: json };
+  } catch (err) {
+    return { ok: false, error: err.message };
+  }
+}
+
+// `override` ({ phoneNumberId, accessToken }), when given, sends via THAT
+// exact number/token instead of the office's primary one - used when a
+// candidate's conversation arrived through a secondary number (see
+// db/index.js office_secondary_numbers, flowEngine.js) so the reply goes
+// back out the SAME number they messaged, keeping it the same WhatsApp
+// chat thread on their phone rather than appearing from an unrelated
+// contact. Every existing caller that doesn't pass this behaves exactly as
+// before - office's primary credentials, unchanged.
+async function postMessage(city, payload, override) {
   const office = getOfficeByCity(city);
-  if (!office || !office.phone_number_id || !office.access_token) {
+  const phoneNumberId = override?.phoneNumberId || office?.phone_number_id;
+  const accessToken = override?.accessToken || office?.access_token;
+  if (!phoneNumberId || !accessToken) {
     throw new Error(`Office "${city}" has no configured WhatsApp credentials.`);
   }
 
-  const res = await fetch(`${GRAPH_BASE}/${office.phone_number_id}/messages`, {
+  const res = await fetch(`${GRAPH_BASE}/${phoneNumberId}/messages`, {
     method: 'POST',
     headers: {
-      Authorization: `Bearer ${office.access_token}`,
+      Authorization: `Bearer ${accessToken}`,
       'Content-Type': 'application/json',
     },
     body: JSON.stringify({ messaging_product: 'whatsapp', ...payload }),
@@ -149,66 +258,78 @@ async function postMessage(city, payload) {
   return json;
 }
 
-async function sendText(city, to, body) {
-  return postMessage(city, { to, type: 'text', text: { body } });
+async function sendText(city, to, body, override) {
+  return postMessage(city, { to, type: 'text', text: { body } }, override);
 }
 
 // Reply buttons: up to 3 tappable options. Each button's `id` is what comes
 // back in the webhook's interactive.button_reply.id when tapped - the
 // caller is responsible for choosing ids the message handler understands.
 // Per WhatsApp API limits: max 3 buttons, each title max 20 characters.
-async function sendInteractiveButtons(city, to, { body, buttons }) {
-  return postMessage(city, {
-    to,
-    type: 'interactive',
-    interactive: {
-      type: 'button',
-      body: { text: body },
-      action: {
-        buttons: buttons.slice(0, 3).map((b) => ({
-          type: 'reply',
-          reply: { id: b.id, title: String(b.title).slice(0, 20) },
-        })),
+async function sendInteractiveButtons(city, to, { body, buttons }, override) {
+  return postMessage(
+    city,
+    {
+      to,
+      type: 'interactive',
+      interactive: {
+        type: 'button',
+        body: { text: body },
+        action: {
+          buttons: buttons.slice(0, 3).map((b) => ({
+            type: 'reply',
+            reply: { id: b.id, title: String(b.title).slice(0, 20) },
+          })),
+        },
       },
     },
-  });
+    override
+  );
 }
 
 // List message: for 4+ options where reply buttons (max 3) don't fit.
 // `sections` is [{ title?, rows: [{ id, title, description? }] }] - max 10
 // rows total across all sections; each row title max 24 characters.
-async function sendInteractiveList(city, to, { body, buttonLabel, sections }) {
-  return postMessage(city, {
-    to,
-    type: 'interactive',
-    interactive: {
-      type: 'list',
-      body: { text: body },
-      action: {
-        button: String(buttonLabel).slice(0, 20),
-        sections: sections.map((s) => ({
-          ...(s.title ? { title: s.title } : {}),
-          rows: s.rows.map((r) => ({
-            id: r.id,
-            title: String(r.title).slice(0, 24),
-            ...(r.description ? { description: String(r.description).slice(0, 72) } : {}),
+async function sendInteractiveList(city, to, { body, buttonLabel, sections }, override) {
+  return postMessage(
+    city,
+    {
+      to,
+      type: 'interactive',
+      interactive: {
+        type: 'list',
+        body: { text: body },
+        action: {
+          button: String(buttonLabel).slice(0, 20),
+          sections: sections.map((s) => ({
+            ...(s.title ? { title: s.title } : {}),
+            rows: s.rows.map((r) => ({
+              id: r.id,
+              title: String(r.title).slice(0, 24),
+              ...(r.description ? { description: String(r.description).slice(0, 72) } : {}),
+            })),
           })),
-        })),
+        },
       },
     },
-  });
+    override
+  );
 }
 
 // Meta's two-step media download flow: resolve the media ID to a temporary
-// signed URL, then fetch the binary with the same access token.
-async function downloadMedia(city, mediaId) {
+// signed URL, then fetch the binary with the same access token. `override`
+// (see postMessage above) - a candidate's CV sent via a secondary number
+// must be downloaded with THAT number's token, not the office's primary
+// one (a media id is scoped to whichever WABA actually received it).
+async function downloadMedia(city, mediaId, override) {
   const office = getOfficeByCity(city);
-  if (!office || !office.access_token) {
+  const accessToken = override?.accessToken || office?.access_token;
+  if (!accessToken) {
     throw new Error(`Office "${city}" has no configured access token.`);
   }
 
   const metaRes = await fetch(`${GRAPH_BASE}/${mediaId}`, {
-    headers: { Authorization: `Bearer ${office.access_token}` },
+    headers: { Authorization: `Bearer ${accessToken}` },
   });
   const meta = await metaRes.json();
   if (!metaRes.ok) {
@@ -216,7 +337,7 @@ async function downloadMedia(city, mediaId) {
   }
 
   const fileRes = await fetch(meta.url, {
-    headers: { Authorization: `Bearer ${office.access_token}` },
+    headers: { Authorization: `Bearer ${accessToken}` },
   });
   if (!fileRes.ok) {
     throw new Error(`Failed to download media binary (HTTP ${fileRes.status})`);
@@ -235,9 +356,11 @@ async function downloadMedia(city, mediaId) {
 // media ID good for one outbound send - required before sending any
 // image/document via sendMediaMessage below (WhatsApp doesn't accept raw
 // bytes or arbitrary URLs directly in the message payload for this).
-async function uploadMedia(city, { buffer, mimeType, filename }) {
+async function uploadMedia(city, { buffer, mimeType, filename }, override) {
   const office = getOfficeByCity(city);
-  if (!office || !office.phone_number_id || !office.access_token) {
+  const phoneNumberId = override?.phoneNumberId || office?.phone_number_id;
+  const accessToken = override?.accessToken || office?.access_token;
+  if (!phoneNumberId || !accessToken) {
     throw new Error(`Office "${city}" has no configured WhatsApp credentials.`);
   }
 
@@ -245,9 +368,9 @@ async function uploadMedia(city, { buffer, mimeType, filename }) {
   form.append('messaging_product', 'whatsapp');
   form.append('file', new Blob([buffer], { type: mimeType }), filename || 'upload');
 
-  const res = await fetch(`${GRAPH_BASE}/${office.phone_number_id}/media`, {
+  const res = await fetch(`${GRAPH_BASE}/${phoneNumberId}/media`, {
     method: 'POST',
-    headers: { Authorization: `Bearer ${office.access_token}` },
+    headers: { Authorization: `Bearer ${accessToken}` },
     body: form,
   });
   const json = await res.json();
@@ -265,10 +388,10 @@ async function uploadMedia(city, { buffer, mimeType, filename }) {
 // voice note that isn't one of these will be rejected by Meta's API with a
 // clear error, surfaced through the same postMessage error path as any other
 // send failure.
-async function sendMediaMessage(city, to, { mediaId, type, filename }) {
+async function sendMediaMessage(city, to, { mediaId, type, filename }, override) {
   const kind = type === 'image' || type === 'audio' ? type : 'document';
   const payload = { [kind]: { id: mediaId, ...(kind === 'document' && filename ? { filename } : {}) } };
-  return postMessage(city, { to, type: kind, ...payload });
+  return postMessage(city, { to, type: kind, ...payload }, override);
 }
 
 // WhatsApp Business Calling (see services/callsAdmin.js for the office-scoped
@@ -406,15 +529,21 @@ module.exports = {
   getOfficeByCity,
   getAllOffices,
   getOfficeByPhoneNumberId,
+  listSecondaryNumbers,
+  addSecondaryNumber,
+  removeSecondaryNumber,
+  getSecondaryNumber,
   upsertOfficeCredentials,
   setOfficeDriveFolder,
   setOfficeWabaId,
   setOfficeBotEnabled,
   subscribeAppToWaba,
   getWabaSubscribedApps,
+  exchangeEmbeddedSignupCode,
   uploadMedia,
   sendMediaMessage,
   verifyOfficeConnection,
+  verifySecondaryNumberConnection,
   sendText,
   sendInteractiveButtons,
   sendInteractiveList,

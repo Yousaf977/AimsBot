@@ -1,8 +1,12 @@
 // All bot-facing copy lives here so wording changes never require touching
 // flow logic. Every message is kept short per spec Section 7 (1-4 lines).
 
-// One flat menu covering everything a candidate can ask for up front - no
-// "Interact with HR" option (removed per explicit instruction) and no
+const { officeRoleRows } = require('../knowledge/companyKnowledge');
+const { getConfig } = require('../db');
+
+// One flat menu covering everything a candidate can ask for up front,
+// including "Contact with HR" (escalates straight to a human - see
+// flowEngine.js's key === '5' handler - no separate sub-menu), and no
 // separate General Information sub-menu (its 3 options - locations, timings,
 // salary - are merged directly into this same first message instead of
 // requiring a second step to reach them).
@@ -20,8 +24,18 @@ Welcome to Aims Technologies! 👋 How may I help you today?
 2️⃣ Office Locations
 3️⃣ Office Timings
 4️⃣ Basic Salary
+5️⃣ Contact with HR
 
-Reply with 1, 2, 3, or 4.`;
+Reply with 1, 2, 3, 4, or 5.`;
+}
+
+// Sent the moment a candidate picks "Contact with HR" - immediately flags
+// the chat for a human reply (see flowEngine.js's key === '5' handler,
+// which sets escalation_pending/unread) rather than answering anything
+// itself, so HR sees it highlighted/unread in the Conversations inbox the
+// same way an unanswerable mid-application question already does.
+function contactHrAck() {
+  return `Thanks for reaching out! 🙏 I've notified our HR team and someone will reply to you here shortly.`;
 }
 
 function welcomeBackPrefix(completedCity) {
@@ -189,45 +203,74 @@ function reAskPhone() {
 // Sent right after the candidate confirms their details are correct.
 // `office` is the knowledge.offices[city] entry for the candidate's
 // SELECTED LIVING CITY (not necessarily the number they messaged).
-function interviewInvite(name, office, dateStr, website) {
-  const mapsLine = office.mapsLink ? `\n\nLocation: ${office.mapsLink}` : '';
-  return `Dear ${name}!
+// `shiftHours` is THIS candidate's office+role's current working hours (see
+// knowledge/companyKnowledge.js roleTerms, Company Info -> Offices -> Hiring
+// details) - a real glitch found live: this invite used to quote a
+// hardcoded "3:00 PM to 12:00 AM" no matter what was actually saved there,
+// so changing a shift's timings in Company Info never reached candidates.
+// Editable from Admin Settings -> Message Templates (see routes/admin.js
+// GET/PUT /message-templates/interview-invite) - config key
+// 'interview_invite_template' holds the admin's custom version, if any;
+// {{placeholders}} are substituted below. Kept as the literal default text
+// (not just documentation) so "Reset to default" in the UI, and every
+// candidate who gets this message before an admin ever customizes it, see
+// EXACTLY this wording - zero behavior change until someone actually edits it.
+const DEFAULT_INTERVIEW_INVITE_TEMPLATE = `Dear {{name}}!
 
-Thank you for showing interest! You're invited for a Walk-in Interview on *${dateStr}*, between ${office.interviewWindow} (Monday to Saturday).
-Our offered shift timings are: 3:00 PM to 12:00 AM (including multiple short breaks).
+Thank you for showing interest! You're invited for a Walk-in Interview on *{{date}}*, between {{interviewWindow}} (Monday to Saturday).
+Our offered shift timings are: {{shiftHours}} (including multiple short breaks).
 
 UK outbound campaign B2B — good English communication is required.
 
 *Kindly come in professional attire.*
 
-Address: ${office.address}${mapsLine}
+Address: {{address}}{{locationLine}}
 
-Website: ${website}
-Office Landline: ${office.landline} (Call between 3pm to 12am, Monday to Saturday)
-HR Contact Number: ${office.callNumber}
+Website: {{website}}
+Office Landline: {{landline}} (Call during office hours: {{shiftHours}})
+HR Contact Number: {{callNumber}}
 
 HR Department
 Aims Technologies`;
+
+function renderTemplate(template, vars) {
+  return template.replace(/\{\{(\w+)\}\}/g, (_, key) => (vars[key] != null ? vars[key] : ''));
+}
+
+function interviewInvite(name, office, dateStr, website, shiftHours) {
+  const template = getConfig('interview_invite_template') || DEFAULT_INTERVIEW_INVITE_TEMPLATE;
+  const locationLine = office.mapsLink ? `\n\nLocation: ${office.mapsLink}` : '';
+  return renderTemplate(template, {
+    name,
+    date: dateStr,
+    interviewWindow: office.interviewWindow,
+    shiftHours,
+    address: office.address,
+    locationLine,
+    website,
+    landline: office.landline,
+    callNumber: office.callNumber,
+  });
 }
 
 // Candidate asked to reschedule to a specific day - reuses interviewInvite
 // verbatim per the explicit spec: send the same interview template again,
 // just with the new day, rather than inventing separate reschedule wording.
-function rescheduleConfirmed(name, office, dateStr, website) {
-  return `No problem! Here's your updated interview schedule:\n\n${interviewInvite(name, office, dateStr, website)}`;
+function rescheduleConfirmed(name, office, dateStr, website, shiftHours) {
+  return `No problem! Here's your updated interview schedule:\n\n${interviewInvite(name, office, dateStr, website, shiftHours)}`;
 }
 
 // Candidate re-applied to the SAME city within the 20-day cooldown after
 // their existing interview_date (see flowEngine.js's RESCHEDULE_COOLDOWN_MS)
 // - reminds them of the interview already on file instead of silently
 // booking a brand new slot on top of it.
-function alreadyHasRecentInterview(name, office, dateStr, website) {
+function alreadyHasRecentInterview(name, office, dateStr, website, shiftHours) {
   return `Hi ${name}! You already have a Walk-in Interview on file for *${dateStr}*, between ${office.interviewWindow} (Monday to Saturday) - no need to reapply.
 
 Address: ${office.address}
 
 Website: ${website}
-Office Landline: ${office.landline} (Call between 3pm to 12am, Monday to Saturday)
+Office Landline: ${office.landline} (Call during office hours: ${shiftHours})
 HR Contact Number: ${office.callNumber}
 
 If you need to reschedule, just let us know your preferred day and time.`;
@@ -289,42 +332,31 @@ Lahore: ${offices.Lahore.callNumber}
 Islamabad: ${offices.Islamabad.callNumber}`;
 }
 
-// Roles can optionally override the company-wide default salary/working
-// hours (see CompanyInfoEditor.jsx "Salary"/"Working Hours" per role) -
-// different positions genuinely pay differently and work different shifts.
-// A role with no override just falls back to the shared default, so a
-// single-role setup (the common case) behaves exactly as before.
-function roleSalary(role, knowledge) {
-  return role.salary || knowledge.basicSalary;
-}
-function roleWorkingHours(role, knowledge) {
-  return role.workingHours || knowledge.workingHours;
-}
-
+// Salary and working hours come per office AND per role (Company Info >
+// Offices > "Hiring details") - the same job can pay differently in each
+// office. When every office shares the same figures (the common case) the
+// short combined answer is used; otherwise each office is listed separately
+// so no candidate is quoted another office's pay.
 function officeTimings(knowledge) {
-  const roles = knowledge.openRoles || [];
-  const hoursSet = new Set(roles.map((r) => roleWorkingHours(r, knowledge)));
+  const rows = officeRoleRows(knowledge);
+  const hoursSet = new Set(rows.map((r) => r.workingHours));
   if (hoursSet.size <= 1) {
     return `Our working hours: ${knowledge.workingHours}.\n\n${menuFooter()}`;
   }
-  // Roles genuinely have different shifts - list each one instead of
-  // collapsing them into one (possibly wrong) combined answer.
-  const lines = roles.map((r) => `${r.title}: ${roleWorkingHours(r, knowledge)}`).join('\n');
-  return `Our working hours by role:\n${lines}\n\n${menuFooter()}`;
+  const lines = rows.map((r) => `${r.city} - ${r.title}: ${r.workingHours}`).join('\n');
+  return `Our working hours by office and role:\n${lines}\n\n${menuFooter()}`;
 }
 
 function basicSalaryAnswer(knowledge) {
-  const roles = knowledge.openRoles || [];
+  const rows = officeRoleRows(knowledge);
   const womenBonus = knowledge.employeeBenefits.womenEmpowerment.match(/\d+%/)?.[0] || '5%';
-  const salarySet = new Set(roles.map((r) => roleSalary(r, knowledge)));
+  const salarySet = new Set(rows.map((r) => r.salary));
   if (salarySet.size <= 1) {
-    const roleNames = roles.map((r) => r.title).join('/');
+    const roleNames = (knowledge.openRoles || []).map((r) => r.title).join('/');
     return `The basic salary for our ${roleNames} role is PKR ${knowledge.basicSalary}. ${knowledge.basicSalaryNote} Female employees also receive an additional ${womenBonus} bonus.\n\n${menuFooter()}`;
   }
-  // Roles genuinely have different pay - list each one instead of collapsing
-  // them into one (possibly wrong) combined figure.
-  const lines = roles.map((r) => `${r.title}: PKR ${roleSalary(r, knowledge)}`).join('\n');
-  return `Basic salary by role:\n${lines}\n\n${knowledge.basicSalaryNote} Female employees also receive an additional ${womenBonus} bonus.\n\n${menuFooter()}`;
+  const lines = rows.map((r) => `${r.city} - ${r.title}: PKR ${r.salary}`).join('\n');
+  return `Basic salary by office and role:\n${lines}\n\n${knowledge.basicSalaryNote} Female employees also receive an additional ${womenBonus} bonus.\n\n${menuFooter()}`;
 }
 
 function menuFooter() {
@@ -379,6 +411,7 @@ function askForPendingFieldFirmly(stage) {
 
 module.exports = {
   mainMenu,
+  contactHrAck,
   welcomeBackPrefix,
   rolesOpenIntro,
   askWhichRole,
@@ -405,6 +438,7 @@ module.exports = {
   reAskEmail,
   reAskCity,
   interviewInvite,
+  DEFAULT_INTERVIEW_INVITE_TEMPLATE,
   rescheduleConfirmed,
   alreadyHasRecentInterview,
   rescheduleSundayClosed,

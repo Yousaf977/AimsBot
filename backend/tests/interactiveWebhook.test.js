@@ -137,7 +137,7 @@ test('GET verify handshake still works unmodified', async () => {
   assert.equal(await res.text(), 'abc123');
 });
 
-test('main menu is sent as an interactive list (4 options exceeds the 3-button cap), not plain text', async () => {
+test('main menu is sent as an interactive list (5 options exceeds the 3-button cap), not plain text', async () => {
   const from = '923001111111';
   const status = await post(whatsappTextPayload('pnid-Faisalabad', from, 'hi'));
   assert.equal(status, 200);
@@ -148,7 +148,7 @@ test('main menu is sent as an interactive list (4 options exceeds the 3-button c
   assert.ok(last.body.includes('How may I help you today?'));
   assert.deepEqual(
     last.sections[0].rows.map((r) => r.id),
-    ['menu_roles', 'menu_locations', 'menu_timings', 'menu_salary']
+    ['menu_roles', 'menu_locations', 'menu_timings', 'menu_salary', 'menu_hr']
   );
 });
 

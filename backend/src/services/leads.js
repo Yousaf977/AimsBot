@@ -161,6 +161,66 @@ function listInterviews({ city, createdAfter } = {}) {
   return db.prepare(`SELECT * FROM leads WHERE ${clauses.join(' AND ')} ORDER BY interview_date ASC`).all(...params);
 }
 
+// Canonical form of a phone number for duplicate detection only - digits
+// only, and a local 03xx number becomes 923xx, so "+92 300 1234567",
+// "0300-1234567" and "923001234567" all compare equal. Never written back
+// to the database; stored phone values are left exactly as they came in.
+function normalizePhone(phone) {
+  let digits = String(phone || '').replace(/\D/g, '');
+  if (digits.startsWith('00')) digits = digits.slice(2);
+  if (digits.startsWith('0')) digits = `92${digits.slice(1)}`;
+  return digits;
+}
+
+// The Interview Outcomes tab (and its unscheduled/scheduled exports) must show
+// ONE row per real candidate. The same person can legitimately have one lead
+// row per city they applied to (leads are keyed by phone + living_city), and
+// the same number can be stored in different formats - so rows are grouped by
+// normalizePhone(). Each group has one primary row: the one with an interview
+// date if any (the most recent such), otherwise the most recently updated.
+// The group counts as "scheduled" if ANY of its rows has an interview date,
+// so a candidate with a booked interview in one city never shows up in the
+// "Unscheduled" list because of a second, unbooked application elsewhere.
+// `otherCities` lists the cities of the group's other rows so nothing is
+// hidden - the primary row still carries the outcome/remark.
+function listUniqueCandidates({ city, createdAfter, mode = 'all' } = {}) {
+  const rows = listLeads({ city, createdAfter });
+  const groups = new Map();
+  for (const row of rows) {
+    const key = normalizePhone(row.phone) || `id:${row.id}`;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(row);
+  }
+
+  const result = [];
+  for (const members of groups.values()) {
+    const scheduledMembers = members.filter((r) => r.interview_date);
+    const isScheduled = scheduledMembers.length > 0;
+    if (mode === 'scheduled' && !isScheduled) continue;
+    if (mode === 'unscheduled' && isScheduled) continue;
+
+    const pool = isScheduled ? scheduledMembers : members;
+    const primary = pool.slice().sort((a, b) => (b.interview_date || 0) - (a.interview_date || 0) || b.updated_at - a.updated_at)[0];
+    const otherCities = members.filter((r) => r.id !== primary.id).map((r) => r.living_city);
+    result.push({ ...primary, otherCities: [...new Set(otherCities)] });
+  }
+
+  return result.sort((a, b) => b.updated_at - a.updated_at);
+}
+
+// The flip side of listInterviews above - every lead with NO interview date
+// on file at all, oldest-updated first (so the ones that have been sitting
+// unscheduled longest surface at the top of a calling list). Powers the
+// Interview Outcomes tab's "Unscheduled only" filter/export, for a calling
+// campaign through candidates nobody's gotten to yet.
+function listUnscheduledLeads({ city, createdAfter } = {}) {
+  const { clause: cityClause, params: cityParams, empty } = buildCityClause(city);
+  if (empty) return [];
+  const clauses = ['interview_date IS NULL', cityClause, createdAfter ? 'created_at >= ?' : null].filter(Boolean);
+  const params = createdAfter ? [...cityParams, createdAfter] : cityParams;
+  return db.prepare(`SELECT * FROM leads WHERE ${clauses.join(' AND ')} ORDER BY updated_at ASC`).all(...params);
+}
+
 // Candidate-driven reschedule (see conversation/flowEngine.js
 // handleRescheduleRequest) - updates the SAME lead row's interview date
 // in place. Deliberately does not touch interview_done - if HR somehow
@@ -246,6 +306,18 @@ function setInterviewDone(id, done) {
 // into the Notes column per explicit instruction. A Sheets hiccup is logged
 // but never thrown - the dashboard's own record of the decision must not be
 // blocked by a transient Sheets/network issue.
+// HR's free-text remark for one candidate (see db/index.js's comment on the
+// `hr_remark` column) - used by the "Interview Outcomes" tab's Remark
+// dropdown/custom text box. `remark` null/'' clears it back to blank.
+// Deliberately NOT synced to the Google Sheet or touched by anything else
+// that writes to this lead - the only way this column ever changes is
+// through this one function.
+function setHrRemark(id, remark) {
+  const lead = db.prepare('SELECT id FROM leads WHERE id = ?').get(id);
+  if (!lead) throw new Error('Lead not found.');
+  db.prepare('UPDATE leads SET hr_remark = ?, updated_at = ? WHERE id = ?').run(remark || null, Date.now(), id);
+}
+
 async function setInterviewOutcome(id, outcomes) {
   // Handle both legacy single outcome and new array of outcomes
   let normalized = null;
@@ -343,11 +415,15 @@ module.exports = {
   findLeadByPhoneAndCity,
   listLeads,
   listInterviews,
+  listUnscheduledLeads,
+  listUniqueCandidates,
+  normalizePhone,
   listInterviewsOnDate,
   updateInterviewDate,
   countInterviewsOnDate,
   setInterviewDone,
   setInterviewOutcome,
+  setHrRemark,
   deleteLead,
   deleteLeadsByPhone,
   VALID_OUTCOMES,

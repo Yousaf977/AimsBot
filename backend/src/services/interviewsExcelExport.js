@@ -75,10 +75,17 @@ async function buildInterviewsWorkbook(leads, { officeLabel, dateLabel }) {
 }
 
 // Scheduled_Interviews_{OfficeName}_{YYYY-MM-DD}.xlsx, or
-// All_Leads_{OfficeName}.xlsx when dateStr is null (no date filter).
-function buildFileName(officeLabel, dateStr) {
+// All_Leads_{OfficeName}.xlsx when dateStr is null (no date filter) and no
+// explicit `prefix` override is given. `prefix` (e.g. 'Unscheduled_Candidates'
+// - see routes/admin.js /interviews/export filter=unscheduled|scheduled)
+// lets a caller that isn't filtering by a specific calendar date still get
+// a filename that says what the list actually is, instead of the generic
+// "All_Leads" default.
+function buildFileName(officeLabel, dateStr, prefix) {
   const safeLabel = String(officeLabel || 'All_Offices').replace(/[^a-zA-Z0-9_-]+/g, '_');
-  return dateStr ? `Scheduled_Interviews_${safeLabel}_${dateStr}.xlsx` : `All_Leads_${safeLabel}.xlsx`;
+  if (dateStr) return `Scheduled_Interviews_${safeLabel}_${dateStr}.xlsx`;
+  if (prefix) return `${prefix}_${safeLabel}.xlsx`;
+  return `All_Leads_${safeLabel}.xlsx`;
 }
 
 module.exports = { buildInterviewsWorkbook, buildFileName };

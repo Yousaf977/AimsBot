@@ -122,15 +122,24 @@ function requireAdmin(req, res, next) {
 // every HR account that's never had this set, meaning unrestricted/full
 // access, matching the behavior every HR login has always had. A
 // restricted_admin account needs `section` in its granted permissions.
+//
+// `section` may also be an array of sections - passes if the account has
+// ANY one of them. This exists for routes reused by two frontend
+// surfaces gated on two different sections (e.g. /tardy/sync-health is
+// read by both the Tardy Points tab, gated on 'tardy', and the separate
+// Tardy Sync Agents settings page, gated on 'tardySync' - see App.jsx) -
+// a restricted_admin granted only the narrower one must not get a 403 on
+// data the broader one has always been allowed to read.
 function requireSection(section) {
+  const sections = Array.isArray(section) ? section : [section];
   return (req, res, next) => {
     if (req.adminRole === 'admin') return next();
     if (req.adminRole === 'office') {
       if (req.adminPermissions === null || req.adminPermissions === undefined) return next();
-      if (req.adminPermissions.includes(section)) return next();
+      if (sections.some((s) => req.adminPermissions.includes(s))) return next();
       return res.status(403).json({ error: 'You do not have access to this section.' });
     }
-    if (req.adminRole === 'restricted_admin' && req.adminPermissions.includes(section)) return next();
+    if (req.adminRole === 'restricted_admin' && sections.some((s) => req.adminPermissions.includes(s))) return next();
     return res.status(403).json({ error: 'You do not have access to this section.' });
   };
 }

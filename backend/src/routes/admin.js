@@ -8,12 +8,16 @@ const googleDrive = require('../services/googleDrive');
 const { isConfigured: isGoogleConfigured } = require('../services/googleAuth');
 const googleOAuth = require('../services/googleOAuth');
 const companyInfo = require('../services/companyInfo');
+const messages = require('../conversation/messages');
 const leadsService = require('../services/leads');
 const learning = require('../services/learning');
 const conversationsAdmin = require('../services/conversationsAdmin');
 const callsAdmin = require('../services/callsAdmin');
 const callSignaling = require('../services/callSignaling');
 const tardyService = require('../services/tardyService');
+const tardyPolicy = require('../services/tardyPolicy');
+const teamsSync = require('../services/teamsSync');
+const graphAuth = require('../services/graphAuth');
 const cvSubmissions = require('../services/cvSubmissions');
 const cvDatabaseExcelExport = require('../services/cvDatabaseExcelExport');
 const interviewEvaluations = require('../services/interviewEvaluations');
@@ -204,7 +208,11 @@ function resolveOfficeScopeFor(req, res) {
   return { ok: true, scope: req.query.city || null };
 }
 
-router.get('/leads', requireSection('leads'), (req, res) => {
+// Also readable by 'outcomeTracker' (the cut-down "Interview Outcomes" tab -
+// see App.jsx OFFICE_NAV_ITEMS/ADMIN_NAV_ITEMS) - it reuses this exact same
+// list, just rendered with far fewer columns, so an account granted ONLY
+// that narrower section (not full 'leads') still gets data to show.
+router.get('/leads', requireSection(['leads', 'outcomeTracker']), (req, res) => {
   const { ok, scope } = resolveOfficeScopeFor(req, res);
   if (!ok) return;
   res.json({ leads: leadsService.listLeads({ city: scope, createdAfter: req.adminHistoryCutoff }) });
@@ -218,17 +226,40 @@ router.get('/interviews', requireSection('interviews'), (req, res) => {
   res.json({ interviews: leadsService.listInterviews({ city: scope, createdAfter: req.adminHistoryCutoff }) });
 });
 
-// Leads tab's Excel download - every interview scheduled on one specific
-// calendar day when `date` is given (a plain 'YYYY-MM-DD', interpreted as a
-// local calendar day, matching listInterviewsOnDate's day-boundary logic),
-// or, when `date` is omitted, every lead in scope regardless of interview
-// date - matches the Leads table's own "all leads" default view.
-router.get('/interviews/export', requireSection('interviews'), async (req, res) => {
+// Interview Outcomes tab's list - one row per REAL candidate (duplicates across
+// cities / phone formats collapsed, see services/leads.js listUniqueCandidates),
+// optionally narrowed by ?filter=scheduled|unscheduled. Leads and Scheduled
+// Interviews keep showing per-city rows exactly as before; only this tab and
+// its filtered exports dedupe.
+router.get('/outcome-candidates', requireSection(['leads', 'interviews', 'outcomeTracker']), (req, res) => {
   const { ok, scope } = resolveOfficeScopeFor(req, res);
   if (!ok) return;
-  const { date } = req.query;
+  const { filter } = req.query;
+  const mode = filter === 'scheduled' || filter === 'unscheduled' ? filter : 'all';
+  res.json({ leads: leadsService.listUniqueCandidates({ city: scope, createdAfter: req.adminHistoryCutoff, mode }) });
+});
+
+// Leads tab's Excel download - every interview scheduled on one specific
+// calendar day when `date` is given (a plain 'YYYY-MM-DD', interpreted as a
+// local calendar day, matching listInterviewsOnDate's day-boundary logic);
+// or, when `filter=unscheduled`/`filter=scheduled` is given instead (see the
+// Interview Outcomes tab's own filter - OutcomeTracker.jsx), every lead in
+// scope with/without an interview date on file, for downloading just a
+// calling list of candidates nobody's scheduled yet; or, with neither,
+// every lead in scope regardless of interview date - matches the Leads
+// table's own "all leads" default view. Despite living under Scheduled
+// Interviews' 'interviews' section historically, this button is physically
+// in the Leads AND Interview Outcomes tabs too - any of the three
+// permissions is enough, so an account granted only one of them isn't
+// handed a download button that 403s the moment they click it.
+router.get('/interviews/export', requireSection(['interviews', 'leads', 'outcomeTracker']), async (req, res) => {
+  const { ok, scope } = resolveOfficeScopeFor(req, res);
+  if (!ok) return;
+  const { date, filter } = req.query;
 
   let leads;
+  let dateLabel = null;
+  let filePrefix = null;
   if (date) {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
       return res.status(400).json({ error: 'date must be in YYYY-MM-DD format.' });
@@ -238,13 +269,23 @@ router.get('/interviews/export', requireSection('interviews'), async (req, res) 
       return res.status(400).json({ error: 'date is not a valid calendar date.' });
     }
     leads = leadsService.listInterviewsOnDate({ city: scope, dateMs });
+  } else if (filter === 'unscheduled') {
+    // Deduped to one row per real candidate (see services/leads.js
+    // listUniqueCandidates) - the same list the Interview Outcomes tab shows.
+    leads = leadsService.listUniqueCandidates({ city: scope, createdAfter: req.adminHistoryCutoff, mode: 'unscheduled' });
+    dateLabel = 'Unscheduled';
+    filePrefix = 'Unscheduled_Candidates';
+  } else if (filter === 'scheduled') {
+    leads = leadsService.listUniqueCandidates({ city: scope, createdAfter: req.adminHistoryCutoff, mode: 'scheduled' });
+    dateLabel = 'Scheduled';
+    filePrefix = 'Scheduled_Candidates';
   } else {
     leads = leadsService.listLeads({ city: scope, createdAfter: req.adminHistoryCutoff });
   }
 
   const officeLabel = req.adminRole === 'office' ? req.adminOffice : Array.isArray(scope) ? scope.join(', ') : scope || '';
-  const buffer = await interviewsExcelExport.buildInterviewsWorkbook(leads, { officeLabel, dateLabel: date || null });
-  const fileName = interviewsExcelExport.buildFileName(officeLabel, date || null);
+  const buffer = await interviewsExcelExport.buildInterviewsWorkbook(leads, { officeLabel, dateLabel: date || dateLabel });
+  const fileName = interviewsExcelExport.buildFileName(officeLabel, date || null, filePrefix);
 
   res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
   res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
@@ -266,10 +307,15 @@ router.patch('/leads/:id/interview-done', requireSection('interviews'), (req, re
   res.json({ ok: true });
 });
 
-// Scheduled Interviews tab's outcome dropdown - replaces the done/not-done
-// checkbox above. `outcomes` is an array of valid outcome codes, or null.
-// Multiple outcomes are stored as JSON array for multi-select support.
-router.patch('/leads/:id/interview-outcome', requireSection('interviews'), async (req, res) => {
+// The Scheduled Interviews tab, the Leads tab, AND the Interview Outcomes
+// tab all have this same multi-select outcome dropdown (see frontend
+// InterviewScheduler.jsx, LeadsViewer.jsx, OutcomeTracker.jsx) - any ONE of
+// 'interviews'/'leads'/'outcomeTracker' is enough to use it, so an account
+// granted only the narrow Interview Outcomes tab doesn't get a silent 403
+// the moment they touch the exact same dropdown Leads/Scheduled Interviews
+// already expose. `outcomes` is an array of valid outcome codes, or null.
+// Multiple outcomes are stored as a JSON array for multi-select support.
+router.patch('/leads/:id/interview-outcome', requireSection(['interviews', 'leads', 'outcomeTracker']), async (req, res) => {
   const outcomes = req.body?.outcomes ?? null;
 
   // Accept both legacy single-outcome format and new array format
@@ -304,6 +350,31 @@ router.patch('/leads/:id/interview-outcome', requireSection('interviews'), async
   res.json({ ok: true });
 });
 
+// HR's free-text remark (see services/leads.js setHrRemark's comment) - same
+// office-scoping and same three-way permission gate as the outcome dropdown
+// right above it, since both live on the same row in the Interview Outcomes
+// tab (and on Leads/Scheduled Interviews too). `remark` is plain text (a
+// dropdown preset's own label, or whatever was typed into "Custom...") or
+// null to clear it.
+router.patch('/leads/:id/remark', requireSection(['interviews', 'leads', 'outcomeTracker']), (req, res) => {
+  const remark = typeof req.body?.remark === 'string' ? req.body.remark.trim() : null;
+  if (remark && remark.length > 500) {
+    return res.status(400).json({ error: 'remark must be 500 characters or fewer.' });
+  }
+
+  const lead = db.prepare('SELECT living_city FROM leads WHERE id = ?').get(req.params.id);
+  if (!lead) return res.status(404).json({ error: 'Lead not found.' });
+  if (req.adminRole === 'office' && lead.living_city !== req.adminOffice) {
+    return res.status(404).json({ error: 'Lead not found.' });
+  }
+  if (req.adminRole === 'restricted_admin' && !req.adminOffices.includes(lead.living_city)) {
+    return res.status(404).json({ error: 'Lead not found.' });
+  }
+
+  leadsService.setHrRemark(req.params.id, remark);
+  res.json({ ok: true });
+});
+
 // --- Tardy Points Policy: HR-facing summary/export/manual-flag -------------
 // Reuses resolveOfficeScopeFor exactly like Leads/Interviews above - the
 // actual attendance data comes from each office's own local sync agent (see
@@ -316,6 +387,22 @@ router.patch('/leads/:id/interview-outcome', requireSection('interviews'), async
 // (unchanged from before this existed). Shared here so /summary and
 // /export validate and normalize it identically.
 function parseMonthsParam(req, res) {
+  // Custom date range (?from=2026-08-12&to=2026-09-12) takes over from
+  // ?month= when present - returned as { from, to }, which every
+  // tardyService month-taking function accepts in the same slot.
+  const { from, to } = req.query;
+  if (from || to) {
+    const isDate = (v) => typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v) && !Number.isNaN(Date.parse(`${v}T00:00:00Z`));
+    if (!isDate(from) || !isDate(to)) {
+      res.status(400).json({ error: 'from and to must both be valid dates in YYYY-MM-DD format.' });
+      return null;
+    }
+    if (from > to) {
+      res.status(400).json({ error: 'from date must not be after the to date.' });
+      return null;
+    }
+    return { from, to };
+  }
   const raw = req.query.month;
   if (!raw || (Array.isArray(raw) && raw.length === 0)) {
     res.status(400).json({ error: 'month is required, in YYYY-MM format.' });
@@ -355,7 +442,11 @@ router.get('/tardy/export', requireSection('tardy'), async (req, res) => {
   res.send(Buffer.from(buffer));
 });
 
-router.get('/tardy/sync-health', requireSection('tardy'), (req, res) => {
+// Read by both the Tardy Points tab (its own sync-issues display, gated on
+// 'tardy') and the separate Tardy Sync Agents settings page (gated on
+// 'tardySync', see App.jsx ADMIN_SETTINGS_KEYS) - either permission is
+// enough to read this, since it's the same read-only status info either way.
+router.get('/tardy/sync-health', requireSection(['tardy', 'tardySync']), (req, res) => {
   const { ok, scope } = resolveOfficeScopeFor(req, res);
   if (!ok) return;
   res.json({ runs: tardyService.getRecentSyncRuns(scope) });
@@ -393,6 +484,13 @@ router.delete('/tardy/records', requireSection('tardy'), (req, res) => {
   if (!office || !employeeId || !month || (Array.isArray(month) && month.length === 0)) {
     return res.status(400).json({ error: 'office, employeeId, and month are required.' });
   }
+  // Or a custom range { from, to } of 'YYYY-MM-DD' dates.
+  if (typeof month === 'object' && !Array.isArray(month)) {
+    const okDate = (v) => typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v);
+    if (!okDate(month.from) || !okDate(month.to) || month.from > month.to) {
+      return res.status(400).json({ error: 'month range must have valid from/to dates (YYYY-MM-DD).' });
+    }
+  }
   if (req.adminRole === 'office' && office !== req.adminOffice) {
     return res.status(403).json({ error: 'You do not have access to this office.' });
   }
@@ -422,8 +520,11 @@ router.delete('/tardy/records/all', requireSection('tardy'), (req, res) => {
 // its sync cycle early instead of waiting for its normal interval (see
 // tardyService.js requestSyncNow/shouldSyncNow). Does NOT itself reach into
 // the office PC - it's purely a flag the agent's own polling loop picks up,
-// same office-scoping as /tardy/flag above.
-router.post('/tardy/sync-now', requireSection('tardy'), (req, res) => {
+// same office-scoping as /tardy/flag above. Same either-section reasoning
+// as /tardy/sync-health above - this is the actual button both the Tardy
+// Points tab (legacy, 'tardy') and the dedicated Tardy Sync Agents settings
+// page ('tardySync') call.
+router.post('/tardy/sync-now', requireSection(['tardy', 'tardySync']), (req, res) => {
   const { office } = req.body || {};
   if (!office) return res.status(400).json({ error: 'office is required.' });
   if (req.adminRole === 'office' && office !== req.adminOffice) {
@@ -443,8 +544,11 @@ router.post('/tardy/sync-now', requireSection('tardy'), (req, res) => {
 // routes/tardySync.js's /ingest uses - no separate background program or
 // secret key needed on the office PC at all for this path. Same
 // office-scoping as every other tardy route, same underlying processing
-// (tardyService.ingestRecords) as the agent-based /ingest route.
-router.post('/tardy/sync-from-file', requireSection('tardy'), (req, res) => {
+// (tardyService.ingestRecords) as the agent-based /ingest route. This is
+// what the "Sync Now" button actually calls in a browser that supports the
+// File System Access API (Chrome/Edge) - the same either-section reasoning
+// as /tardy/sync-health above applies here too.
+router.post('/tardy/sync-from-file', requireSection(['tardy', 'tardySync']), (req, res) => {
   const { office, records } = req.body || {};
   if (!office) return res.status(400).json({ error: 'office is required.' });
   if (records !== undefined && !Array.isArray(records)) {
@@ -502,6 +606,73 @@ router.delete('/tardy/management-personnel', requireSection('tardy'), (req, res)
   res.json({ ok: true });
 });
 
+// Admin Staff attendance (see db/index.js's comment on
+// tardy_admin_staff_records) - office staff never captured by the ZKBio
+// sync agent at all (in every office, not just one), so HR manually enters
+// their daily check-in/check-out here instead, which feeds into the exact
+// same tardy_daily_records/points calculation as everyone else. Same
+// office-scoping as Management Personnel/Day Override above.
+router.get('/tardy/admin-staff', requireSection('tardy'), (req, res) => {
+  const { ok, scope } = resolveOfficeScopeFor(req, res);
+  if (!ok) return;
+  res.json({ adminStaffRecords: tardyService.listAdminStaffRecords(scope, req.query.month || null) });
+});
+
+// No scheduledStartMinutes here at all - per explicit instruction, there
+// is no separate settable "Scheduled Start" field for Admin Staff, ever.
+// An employee's required time is bootstrapped from their own first-ever
+// Check In and then stays fixed - UNLESS isNewShift is set (HR logging a
+// real shift change, e.g. Ali moving from 1 PM-1 AM to 3 PM-3 AM), in
+// which case THIS Check In becomes the new required time going forward,
+// through this exact same form (see tardyService.js addAdminStaffRecord).
+router.post('/tardy/admin-staff', requireSection('tardy'), (req, res) => {
+  const { office, employeeId, employeeName, workDate, checkInMinutes, checkOutMinutes, isNewShift } = req.body || {};
+  if (!office || !employeeId || !workDate) {
+    return res.status(400).json({ error: 'office, employeeId, and workDate are required.' });
+  }
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(workDate)) {
+    return res.status(400).json({ error: 'workDate must be in YYYY-MM-DD format.' });
+  }
+  for (const [label, value] of [['checkInMinutes', checkInMinutes], ['checkOutMinutes', checkOutMinutes]]) {
+    if (value != null && (!Number.isInteger(Number(value)) || Number(value) < 0 || Number(value) > 1439)) {
+      return res.status(400).json({ error: `${label} must be an integer between 0 and 1439 (minutes since midnight), or omitted.` });
+    }
+  }
+  if (isNewShift && checkInMinutes == null) {
+    return res.status(400).json({ error: 'checkInMinutes is required when isNewShift is set - it becomes the new required time.' });
+  }
+  if (req.adminRole === 'office' && office !== req.adminOffice) {
+    return res.status(403).json({ error: 'You do not have access to this office.' });
+  }
+  if (req.adminRole === 'restricted_admin' && !req.adminOffices.includes(office)) {
+    return res.status(403).json({ error: 'You do not have access to this office.' });
+  }
+  const result = tardyService.addAdminStaffRecord(office, {
+    employeeId,
+    employeeName: employeeName || '',
+    workDate,
+    checkInMinutes: checkInMinutes != null ? Number(checkInMinutes) : null,
+    checkOutMinutes: checkOutMinutes != null ? Number(checkOutMinutes) : null,
+    isNewShift: !!isNewShift,
+  });
+  res.json({ ok: true, points: result.points, minutesLate: result.minutesLate, employeeName: result.employeeName, scheduledStartMinutes: result.scheduledStartMinutes });
+});
+
+router.delete('/tardy/admin-staff', requireSection('tardy'), (req, res) => {
+  const { office, employeeId, workDate } = req.body || {};
+  if (!office || !employeeId || !workDate) {
+    return res.status(400).json({ error: 'office, employeeId, and workDate are required.' });
+  }
+  if (req.adminRole === 'office' && office !== req.adminOffice) {
+    return res.status(403).json({ error: 'You do not have access to this office.' });
+  }
+  if (req.adminRole === 'restricted_admin' && !req.adminOffices.includes(office)) {
+    return res.status(403).json({ error: 'You do not have access to this office.' });
+  }
+  tardyService.removeAdminStaffRecord(office, employeeId, workDate);
+  res.json({ ok: true });
+});
+
 // Day overrides ("rain day") - per explicit instruction, some days the
 // company gives everyone extra grace before tardy points start applying
 // (e.g. heavy rain). Waives points for arrivals up to graceUntilMinutes
@@ -550,6 +721,60 @@ router.delete('/tardy/day-overrides', requireSection('tardy'), (req, res) => {
     return res.status(403).json({ error: 'You do not have access to this office.' });
   }
   tardyService.removeDayOverride(office, workDate);
+  res.json({ ok: true });
+});
+
+// Company-wide holidays (see db/index.js's comment on tardy_holidays) - per
+// explicit instruction, only Sunday is off by default and any OTHER day
+// that needs to be off (Eid, a national holiday, etc.) gets added here once
+// and applies to every office at once, unlike Day Override above (which is
+// deliberately per-office). Adding/removing is root-admin-only
+// (requireAdmin, not requireSection) since - unlike every other tardy
+// route - this affects offices the caller may not even have visibility
+// into; a restricted_admin scoped to one office must not be able to
+// silently take every OTHER office off too. Listing is read-only info
+// safe for anyone with 'tardy' access to see.
+router.get('/tardy/holidays', requireSection('tardy'), (req, res) => {
+  res.json({ holidays: tardyService.listHolidays(req.query.month || null) });
+});
+
+router.post('/tardy/holidays', requireAdmin, (req, res) => {
+  const { workDate, reason } = req.body || {};
+  if (!workDate) return res.status(400).json({ error: 'workDate is required.' });
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(workDate)) {
+    return res.status(400).json({ error: 'workDate must be in YYYY-MM-DD format.' });
+  }
+  tardyService.addHoliday(workDate, reason || '');
+  res.json({ ok: true });
+});
+
+router.delete('/tardy/holidays', requireAdmin, (req, res) => {
+  const { workDate } = req.body || {};
+  if (!workDate) return res.status(400).json({ error: 'workDate is required.' });
+  tardyService.removeHoliday(workDate);
+  res.json({ ok: true });
+});
+
+// The classification dropdown on every late/absent day in the expanded
+// per-employee detail row (see db/index.js's comment on
+// tardy_day_classifications) - `classification` one of
+// tardyPolicy.DAY_CLASSIFICATION_KEYS, or null to clear back to
+// unclassified. Same office-scoping as every other tardy route.
+router.patch('/tardy/day-classification', requireSection('tardy'), (req, res) => {
+  const { office, employeeId, workDate, classification } = req.body || {};
+  if (!office || !employeeId || !workDate) {
+    return res.status(400).json({ error: 'office, employeeId, and workDate are required.' });
+  }
+  if (classification != null && !tardyPolicy.DAY_CLASSIFICATION_KEYS.includes(classification)) {
+    return res.status(400).json({ error: `classification must be null or one of: ${tardyPolicy.DAY_CLASSIFICATION_KEYS.join(', ')}.` });
+  }
+  if (req.adminRole === 'office' && office !== req.adminOffice) {
+    return res.status(403).json({ error: 'You do not have access to this office.' });
+  }
+  if (req.adminRole === 'restricted_admin' && !req.adminOffices.includes(office)) {
+    return res.status(403).json({ error: 'You do not have access to this office.' });
+  }
+  tardyService.setDayClassification(office, employeeId, workDate, classification);
   res.json({ ok: true });
 });
 
@@ -853,7 +1078,7 @@ router.get('/call-log', requireSection('calllogs'), (req, res) => {
 // list) - HR was never eligible for the admin-tier sections (meta, social,
 // webhook, google, company, learning) and still isn't; this can only narrow
 // what an HR account already gets, never widen it beyond that.
-const HR_SECTION_KEYS = ['conversations', 'socialchats', 'calllogs', 'interviews', 'leads', 'tardy', 'cvdatabase', 'referrals', 'evaluation'];
+const HR_SECTION_KEYS = ['conversations', 'socialchats', 'calllogs', 'interviews', 'leads', 'tardy', 'cvdatabase', 'referrals', 'evaluation', 'outcomeTracker'];
 
 function sanitizeHrPermissions(input) {
   if (!Array.isArray(input)) return undefined; // omitted entirely -> leave unrestricted (createUser's default)
@@ -938,7 +1163,11 @@ router.delete('/hr-users/:id', requireHrManageAccess, (req, res) => {
 // --- Assign Roles: custom Admin account management (granular permissions) -
 // Also root-admin-only, never grantable - see services/adminUsers.js.
 
-const SECTION_KEYS = ['conversations', 'socialchats', 'calllogs', 'interviews', 'leads', 'tardy', 'meta', 'social', 'webhook', 'google', 'company', 'learning', 'cvdatabase', 'referrals', 'evaluation'];
+// 'tardySync' (Admin Settings -> Tardy Sync Agents, see frontend App.jsx) must
+// be listed here too - sanitizePermissions below silently drops any key not in
+// this list, so without it the checkbox in Assign Roles saved as nothing and
+// showed up unticked again on the next edit.
+const SECTION_KEYS = ['conversations', 'socialchats', 'calllogs', 'interviews', 'leads', 'tardy', 'tardySync', 'teamsSync', 'meta', 'social', 'webhook', 'google', 'company', 'templates', 'learning', 'cvdatabase', 'referrals', 'evaluation', 'outcomeTracker'];
 
 function sanitizePermissions(input) {
   if (!Array.isArray(input)) return [];
@@ -1138,8 +1367,87 @@ router.get('/offices', requireAdminSection('meta'), (req, res) => {
     callingCheckedAt: o.calling_checked_at || null,
     botEnabled: !!o.bot_enabled,
     tardySyncApiKey: maskToken(o.tardy_sync_api_key),
+    secondaryNumbers: whatsapp.listSecondaryNumbers(o.city).map((n) => ({
+      phoneNumberId: n.phone_number_id,
+      accessToken: maskToken(n.access_token),
+      hasAccessToken: !!n.access_token,
+      label: n.label || '',
+      wabaId: n.waba_id || '',
+      addedAt: n.added_at,
+    })),
   }));
   res.json({ offices });
+});
+
+// A second (third, ...) real WhatsApp number that ALSO routes to this same
+// office - see db/index.js's comment on office_secondary_numbers. Root-
+// admin-only to add/remove (same tier as every other WhatsApp-credential
+// route in this file) - a restricted_admin can still SEE them via the GET
+// /offices response above if granted 'meta'.
+router.post('/offices/:city/secondary-numbers', requireAdmin, (req, res) => {
+  const { city } = req.params;
+  if (!whatsapp.getOfficeByCity(city)) return res.status(404).json({ error: `Unknown office "${city}".` });
+  const { phoneNumberId, accessToken, label, wabaId } = req.body || {};
+  if (!phoneNumberId) return res.status(400).json({ error: 'phoneNumberId is required.' });
+
+  // Editing an existing secondary number (e.g. just adding its WABA ID, or
+  // relabeling it) doesn't need a fresh access token resubmitted every time -
+  // same "blank = keep existing" convention the primary office's PUT route
+  // uses - only a BRAND NEW number must supply one up front.
+  const existing = whatsapp.getSecondaryNumber(phoneNumberId.trim());
+  const resolvedAccessToken = (accessToken || '').trim() || existing?.access_token;
+  if (!resolvedAccessToken) {
+    return res.status(400).json({ error: 'accessToken is required for a new number.' });
+  }
+
+  try {
+    whatsapp.addSecondaryNumber(city, {
+      phoneNumberId: phoneNumberId.trim(),
+      accessToken: resolvedAccessToken,
+      label: (label || '').trim(),
+      wabaId: (wabaId || '').trim(),
+    });
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+router.delete('/offices/:city/secondary-numbers/:phoneNumberId', requireAdmin, (req, res) => {
+  whatsapp.removeSecondaryNumber(req.params.phoneNumberId);
+  res.json({ ok: true });
+});
+
+// Same "Test Connection"/"Subscribe App to WABA"/"Check Subscriptions" trio
+// every primary office card gets (see /offices/:city/test etc. below), but
+// for one specific secondary number - looked up by its own phoneNumberId
+// rather than derived from the office row, since a secondary number's
+// credentials/WABA live in office_secondary_numbers, not offices.
+router.post('/offices/:city/secondary-numbers/:phoneNumberId/test', requireAdminSection('meta'), async (req, res) => {
+  const secondary = whatsapp.getSecondaryNumber(req.params.phoneNumberId);
+  if (!secondary || secondary.office !== req.params.city) {
+    return res.status(404).json({ error: 'Secondary number not found for this office.' });
+  }
+  const result = await whatsapp.verifySecondaryNumberConnection(secondary.phone_number_id, secondary.access_token);
+  res.json(result);
+});
+
+router.post('/offices/:city/secondary-numbers/:phoneNumberId/subscribe-waba', requireAdminSection('meta'), async (req, res) => {
+  const secondary = whatsapp.getSecondaryNumber(req.params.phoneNumberId);
+  if (!secondary || secondary.office !== req.params.city) {
+    return res.status(404).json({ error: 'Secondary number not found for this office.' });
+  }
+  const result = await whatsapp.subscribeAppToWaba(req.params.city, { wabaId: secondary.waba_id, accessToken: secondary.access_token });
+  res.json(result);
+});
+
+router.get('/offices/:city/secondary-numbers/:phoneNumberId/waba-subscriptions', requireAdminSection('meta'), async (req, res) => {
+  const secondary = whatsapp.getSecondaryNumber(req.params.phoneNumberId);
+  if (!secondary || secondary.office !== req.params.city) {
+    return res.status(404).json({ error: 'Secondary number not found for this office.' });
+  }
+  const result = await whatsapp.getWabaSubscribedApps(req.params.city, { wabaId: secondary.waba_id, accessToken: secondary.access_token });
+  res.json(result);
 });
 
 // Root-admin-only (matches every other WhatsApp-credential-style secret in
@@ -1226,6 +1534,41 @@ router.post('/offices/:city/subscribe-waba', requireAdminSection('meta'), async 
   const { city } = req.params;
   const result = await whatsapp.subscribeAppToWaba(city);
   res.json(result);
+});
+
+// Finishes the WhatsApp Embedded Signup QR flow (see whatsapp-connect.html,
+// a separate static page - NOT part of the React admin app, deployed
+// alongside it) in one shot: exchanges the short-lived `code` the popup
+// handed back for a real access token (server-side only - needs the App
+// Secret), saves it + the WABA/phone number ids onto this office, then
+// immediately subscribes the app to the WABA so real messages actually
+// start arriving. Gated the same as every other WhatsApp-credential route
+// in this file - the page itself prompts whoever runs it for an admin
+// login and sends it as this same Basic Auth header, it's never hardcoded
+// into the public HTML.
+router.post('/offices/:city/whatsapp-embedded-signup', requireAdminSection('meta'), async (req, res) => {
+  if (!assertOfficeAllowed(req, res)) return;
+  const { city } = req.params;
+  const { code, wabaId, phoneNumberId } = req.body || {};
+  if (!code || !wabaId || !phoneNumberId) {
+    return res.status(400).json({ error: 'code, wabaId, and phoneNumberId are all required.' });
+  }
+  const office = whatsapp.getOfficeByCity(city);
+  if (!office) return res.status(404).json({ error: `Unknown office "${city}".` });
+
+  const exchange = await whatsapp.exchangeEmbeddedSignupCode(code);
+  if (!exchange.ok) return res.status(400).json({ step: 'exchange', error: exchange.error });
+
+  whatsapp.upsertOfficeCredentials(city, { phone_number_id: phoneNumberId, access_token: exchange.accessToken });
+  whatsapp.setOfficeWabaId(city, wabaId);
+
+  const subscribe = await whatsapp.subscribeAppToWaba(city);
+  res.json({
+    ok: true,
+    subscribed: subscribe.ok,
+    subscribeError: subscribe.ok ? null : subscribe.error,
+    expiresIn: exchange.expiresIn,
+  });
 });
 
 router.get('/offices/:city/waba-subscriptions', requireAdminSection('meta'), async (req, res) => {
@@ -1474,6 +1817,33 @@ router.put('/company-info', requireAdminSection('company'), (req, res) => {
   res.json(updated);
 });
 
+// --- D2. Message Templates - the exact wording the bot sends for the
+// Walk-in Interview invite (reused verbatim for reschedule confirmations
+// too, see conversation/messages.js rescheduleConfirmed) - config key
+// 'interview_invite_template' holds the admin's custom version; unset means
+// "use the built-in default", which is also what a candidate sees before
+// anyone has ever customized it.
+router.get('/message-templates/interview-invite', requireAdminSection('templates'), (req, res) => {
+  res.json({
+    template: getConfig('interview_invite_template', null),
+    default: messages.DEFAULT_INTERVIEW_INVITE_TEMPLATE,
+    placeholders: ['name', 'date', 'interviewWindow', 'shiftHours', 'address', 'locationLine', 'website', 'landline', 'callNumber'],
+  });
+});
+
+router.put('/message-templates/interview-invite', requireAdminSection('templates'), (req, res) => {
+  const { template } = req.body || {};
+  if (typeof template !== 'string' || !template.trim()) {
+    // Empty/blank submission means "reset to default" - deleting the config
+    // row (not storing an empty string) so interviewInvite's `|| default`
+    // fallback kicks in exactly as if never customized.
+    db.prepare('DELETE FROM config WHERE key = ?').run('interview_invite_template');
+    return res.json({ ok: true, template: null });
+  }
+  setConfig('interview_invite_template', template);
+  res.json({ ok: true, template });
+});
+
 // --- E. CV Database - walk-in candidate check-in submissions (see
 // db/index.js's comment on cv_submissions, routes/publicForms.js for how
 // they actually arrive) - office-scoped exactly like Leads above: the
@@ -1716,6 +2086,142 @@ router.get('/learning/faqs', requireAdminSection('learning'), (req, res) => {
 
 router.delete('/learning/faqs/:id', requireAdminSection('learning'), (req, res) => {
   learning.deleteFaq(Number(req.params.id));
+  res.json({ ok: true });
+});
+
+// ============================================================================
+// Microsoft Teams attendance sync - reads each mapped department channel and
+// turns "who's late/absent today" messages into tardy classifications
+// automatically (see services/teamsSync.js, docs/TEAMS_SYNC_SETUP.md for the
+// one-time Azure AD app registration this depends on). Gated on 'teamsSync' -
+// a root-only Admin Settings section, grantable to specific IT staff via
+// Assign Roles, same pattern as 'tardySync' (see App.jsx ADMIN_SETTINGS_KEYS).
+// ============================================================================
+
+// Credentials (Tenant/Client id + secret) are root-admin-only to view/set -
+// same sensitivity tier as the Google service account/webhook secrets
+// elsewhere in this file. Never returns the real secret, only whether one is
+// already on file - matches maskToken's pattern for every other stored
+// credential in this app.
+router.get('/teams-sync/config', requireAdmin, (req, res) => {
+  const cfg = graphAuth.getConfig();
+  res.json({ tenantId: cfg.tenantId || '', clientId: cfg.clientId || '', hasSecret: !!cfg.clientSecret, enabled: cfg.enabled });
+});
+
+router.put('/teams-sync/config', requireAdmin, (req, res) => {
+  const { tenantId, clientId, clientSecret, enabled } = req.body || {};
+  graphAuth.setConfig({ tenantId, clientId, clientSecret, enabled: !!enabled });
+  res.json({ ok: true });
+});
+
+// Live Graph lookups so whoever sets up a channel mapping picks it from a
+// real dropdown instead of typing a Team/Channel GUID by hand.
+router.get('/teams-sync/discover/teams', requireSection('teamsSync'), async (req, res) => {
+  try {
+    res.json({ teams: await teamsSync.discoverTeams() });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+router.get('/teams-sync/discover/channels', requireSection('teamsSync'), async (req, res) => {
+  const { teamId } = req.query;
+  if (!teamId) return res.status(400).json({ error: 'teamId is required.' });
+  try {
+    res.json({ channels: await teamsSync.discoverChannels(teamId) });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+router.get('/teams-sync/mappings', requireSection('teamsSync'), (req, res) => {
+  const scope = req.adminRole === 'office' ? req.adminOffice : req.adminRole === 'restricted_admin' ? req.adminOffices : null;
+  res.json({ mappings: teamsSync.listMappings(scope) });
+});
+
+router.post('/teams-sync/mappings', requireSection('teamsSync'), (req, res) => {
+  const { teamId, teamName, channelId, channelName, office } = req.body || {};
+  if (!teamId || !channelId || !office) {
+    return res.status(400).json({ error: 'teamId, channelId, and office are required.' });
+  }
+  if (req.adminRole === 'office' && office !== req.adminOffice) {
+    return res.status(403).json({ error: 'You do not have access to this office.' });
+  }
+  if (req.adminRole === 'restricted_admin' && !req.adminOffices.includes(office)) {
+    return res.status(403).json({ error: 'You do not have access to this office.' });
+  }
+  teamsSync.addMapping({ teamId, teamName, channelId, channelName, office });
+  res.json({ ok: true });
+});
+
+router.delete('/teams-sync/mappings/:channelId', requireSection('teamsSync'), (req, res) => {
+  const existing = teamsSync.listMappings(null).find((m) => m.channelId === req.params.channelId);
+  if (!existing) return res.status(404).json({ error: 'Mapping not found.' });
+  if (req.adminRole === 'office' && existing.office !== req.adminOffice) {
+    return res.status(403).json({ error: 'You do not have access to this office.' });
+  }
+  if (req.adminRole === 'restricted_admin' && !req.adminOffices.includes(existing.office)) {
+    return res.status(403).json({ error: 'You do not have access to this office.' });
+  }
+  teamsSync.removeMapping(req.params.channelId);
+  res.json({ ok: true });
+});
+
+// Manual "Sync Now" - always polls EVERY mapped channel across every office
+// (a single Azure AD app/token covers the whole tenant, there's no per-office
+// split to scope this to), same as clicking it is a company-wide action.
+router.post('/teams-sync/sync-now', requireSection('teamsSync'), async (req, res) => {
+  try {
+    const result = await teamsSync.runSync();
+    res.json({ ok: true, ...result });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+// Fallback for when the Graph API route isn't set up yet (no tenant admin
+// available to grant consent - see services/teamsSync.js parseManualMessage)
+// - copy-paste the exact text of a department's Teams message here instead.
+// Goes through the exact same AI parse -> match -> apply/queue pipeline as a
+// real auto-synced message, so accuracy is identical either way.
+router.post('/teams-sync/parse-manual', requireSection('teamsSync'), async (req, res) => {
+  const { office, text, messageDate } = req.body || {};
+  if (!office) return res.status(400).json({ error: 'office is required.' });
+  if (req.adminRole === 'office' && office !== req.adminOffice) {
+    return res.status(403).json({ error: 'You do not have access to this office.' });
+  }
+  if (req.adminRole === 'restricted_admin' && !req.adminOffices.includes(office)) {
+    return res.status(403).json({ error: 'You do not have access to this office.' });
+  }
+  try {
+    const result = await teamsSync.parseManualMessage({ office, text, messageDate, submittedBy: req.adminUsername || 'admin' });
+    res.json({ ok: true, ...result });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+router.get('/teams-sync/sync-health', requireSection('teamsSync'), (req, res) => {
+  res.json({ runs: teamsSync.getRecentSyncRuns() });
+});
+
+router.get('/teams-sync/reviews', requireSection('teamsSync'), (req, res) => {
+  const scope = req.adminRole === 'office' ? req.adminOffice : req.adminRole === 'restricted_admin' ? req.adminOffices : null;
+  res.json({ reviews: teamsSync.listPendingReviews(scope) });
+});
+
+router.post('/teams-sync/reviews/:id/resolve', requireSection('teamsSync'), (req, res) => {
+  const { employeeId, employeeName, workDate, classification } = req.body || {};
+  try {
+    teamsSync.resolveReview(Number(req.params.id), { employeeId, employeeName, workDate, classification });
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+router.post('/teams-sync/reviews/:id/dismiss', requireSection('teamsSync'), (req, res) => {
+  teamsSync.dismissReview(Number(req.params.id));
   res.json({ ok: true });
 });
 

@@ -261,6 +261,19 @@ function setSocialHumanTakeover(contactId, officeScope, enabled, createdAfter) {
   db.prepare('UPDATE conversations SET human_takeover = ? WHERE contact_id = ?').run(enabled ? 1 : 0, contactId);
 }
 
+// An office can now have more than one real WhatsApp number (see
+// office_secondary_numbers in db/index.js) - a candidate's thread remembers
+// which exact number they messaged in via conversations.inbound_phone_number_id
+// (set by flowEngine.js on inbound), so HR's manual replies here must go back
+// out via that SAME number, not the office's primary one, or the candidate
+// would see the reply arrive from an unrelated WhatsApp contact.
+function resolveOverrideForContact(contactId) {
+  const row = db.prepare('SELECT inbound_phone_number_id FROM conversations WHERE contact_id = ?').get(contactId);
+  if (!row?.inbound_phone_number_id) return undefined;
+  const secondary = whatsapp.getSecondaryNumber(row.inbound_phone_number_id);
+  return secondary ? { phoneNumberId: secondary.phone_number_id, accessToken: secondary.access_token } : undefined;
+}
+
 // Sends a message AS the human agent, bypassing the bot entirely - only
 // callable while human_takeover is on for this contact (enforced by the
 // route). Reuses the exact same sender the bot itself uses for that
@@ -271,7 +284,7 @@ async function sendHumanReply(contactId, office, text, createdAfter) {
   const channel = assertContactBelongsToOffice(contactId, office, createdAfter);
   let waMessageId = null;
   if (channel === 'whatsapp') {
-    const result = await whatsapp.sendText(office, contactId, text);
+    const result = await whatsapp.sendText(office, contactId, text, resolveOverrideForContact(contactId));
     waMessageId = result?.messages?.[0]?.id || null;
   } else {
     waMessageId = await sendViaMeta(channel, contactId, text);
@@ -360,8 +373,9 @@ async function sendHumanMediaReply(contactId, office, { buffer, mimeType, filena
 
   let sentMessageId = null;
   if (channel === 'whatsapp') {
-    const mediaId = await whatsapp.uploadMedia(office, { buffer: uploadBuffer, mimeType: uploadMimeType, filename });
-    const result = await whatsapp.sendMediaMessage(office, contactId, { mediaId, type, filename });
+    const override = resolveOverrideForContact(contactId);
+    const mediaId = await whatsapp.uploadMedia(office, { buffer: uploadBuffer, mimeType: uploadMimeType, filename }, override);
+    const result = await whatsapp.sendMediaMessage(office, contactId, { mediaId, type, filename }, override);
     sentMessageId = result?.messages?.[0]?.id || null;
   } else {
     sentMessageId = await sendMediaViaMeta(channel, contactId, { logText, displayType });

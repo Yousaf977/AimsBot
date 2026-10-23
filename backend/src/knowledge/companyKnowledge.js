@@ -161,6 +161,33 @@ function officeNames() {
   return Object.keys(DEFAULT_COMPANY_KNOWLEDGE.offices);
 }
 
+// Salary and working hours for ONE open role at ONE specific office. Each
+// office has its own hiring details for the same role (Company Info > Offices
+// > "Hiring details") - a candidate in Islamabad and one in Lahore can be
+// offered different pay for the same job. Falls back to the role's own value
+// (older data) and then the company-wide default, so existing setups keep
+// working unchanged until an office gets its own figures.
+function roleTerms(k, city, role) {
+  const officeRole = k.offices?.[city]?.roles?.[role.title] || {};
+  return {
+    salary: officeRole.salary || role.salary || k.basicSalary,
+    workingHours: officeRole.workingHours || role.workingHours || k.workingHours,
+  };
+}
+
+// Every office x open-role combination, flattened - what the salary and
+// working-hours answers list, so each office's figures are always shown
+// separately instead of one number standing in for all of them.
+function officeRoleRows(k) {
+  const rows = [];
+  for (const city of Object.keys(k.offices || {})) {
+    for (const role of k.openRoles || []) {
+      rows.push({ city, title: role.title, ...roleTerms(k, city, role) });
+    }
+  }
+  return rows;
+}
+
 // Renders the full knowledge base as a compact text block for use as the
 // Groq LLM system-prompt context (kept under ~30-word ANSWER constraint
 // separately - this is just the source material, not the answer format).
@@ -178,8 +205,8 @@ function toKnowledgeText(knowledge) {
   // (see CompanyInfoEditor.jsx) - spelled out per role here so the LLM can
   // answer "what's the salary for X" correctly even when roles differ,
   // rather than only ever knowing the one global figure.
-  const rolesDetail = k.openRoles
-    .map((r) => `${r.title}: salary PKR ${r.salary || k.basicSalary}, working hours ${r.workingHours || k.workingHours}`)
+  const rolesDetail = officeRoleRows(k)
+    .map((r) => `${r.city} - ${r.title}: salary PKR ${r.salary}, working hours ${r.workingHours}`)
     .join('\n');
 
   const profile = k.companyProfile;
@@ -211,7 +238,7 @@ Offices:
 ${offices}
 Basic Salary: PKR ${k.basicSalary} for ${roles}. ${k.basicSalaryNote}
 Open Roles: ${roles}
-Salary and working hours by specific role (use these exact figures when asked about ONE named role - they may differ from the general basic salary/working hours above):
+Salary and working hours by office and role (each office can offer different pay for the same role - when asked about a salary or role, answer with the figure for the office the candidate means, and list each office if they didn't name one):
 ${rolesDetail}
 Social Links: Facebook ${k.socialLinks.facebook}, LinkedIn ${k.socialLinks.linkedin}, Instagram ${k.socialLinks.instagram}, YouTube ${k.socialLinks.youtube}
 ${profileText}
@@ -219,4 +246,4 @@ Company Policies (share when a candidate asks about rules/culture/what it's like
 ${policiesText}`;
 }
 
-module.exports = { DEFAULT_COMPANY_KNOWLEDGE, officeNames, toKnowledgeText };
+module.exports = { DEFAULT_COMPANY_KNOWLEDGE, officeNames, toKnowledgeText, roleTerms, officeRoleRows };

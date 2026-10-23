@@ -17,9 +17,19 @@ const helmetMiddleware = helmet({
       // yet the /api/cv-submissions endpoint itself works fine when hit
       // directly - the failure is 100% in the browser refusing to execute
       // the form's script, not the backend.
-      scriptSrc: ["'self'", "'unsafe-eval'", "'unsafe-inline'"],
+      // https://connect.facebook.net is the Facebook JS SDK itself, loaded by
+      // the static whatsapp-connect.html page (frontend/public/) for the
+      // WhatsApp Embedded Signup "Connect your existing WhatsApp Business
+      // app" QR flow - without this, CSP silently blocks the SDK <script>
+      // tag from ever running, same failure shape as the QR form note above.
+      scriptSrc: ["'self'", "'unsafe-eval'", "'unsafe-inline'", 'https://connect.facebook.net'],
       styleSrc: ["'self'", "'unsafe-inline'"],
       imgSrc: ["'self'", 'data:', 'https:'],
+      // The Facebook SDK (FB.init with xfbml:true) opens a hidden iframe to
+      // facebook.com for login/session status, and the login popup itself
+      // posts back via window.postMessage - both need these origins allowed.
+      connectSrc: ["'self'", 'https://connect.facebook.net', 'https://www.facebook.com', 'https://graph.facebook.com'],
+      frameSrc: ["'self'", 'https://www.facebook.com', 'https://staticxx.facebook.com'],
     },
   },
   frameguard: { action: 'deny' },

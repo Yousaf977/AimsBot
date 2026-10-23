@@ -9,6 +9,57 @@ function formatDate(ts) {
   return ts ? formatShortDateTime(ts) : '—';
 }
 
+// Date-range query count - "query" here means a candidate's application
+// (a `leads` row), same scheduled/unscheduled distinction already used by
+// Interview Outcomes (interview_date set = scheduled, null = not yet).
+// Filters entirely client-side against the leads array the dashboard
+// already has loaded - no extra API call needed. From/To are plain
+// <input type="date"> values; leaving either blank means "no lower/upper
+// bound" so the default (both blank) shows the all-time total.
+function QueryDateRangeCard({ leads }) {
+  const [from, setFrom] = useState('');
+  const [to, setTo] = useState('');
+
+  const fromMs = from ? new Date(`${from}T00:00:00`).getTime() : null;
+  const toMs = to ? new Date(`${to}T23:59:59.999`).getTime() : null;
+
+  const inRange = leads.filter((l) => {
+    if (fromMs != null && l.created_at < fromMs) return false;
+    if (toMs != null && l.created_at > toMs) return false;
+    return true;
+  });
+  const scheduledCount = inRange.filter((l) => l.interview_date).length;
+  const unscheduledCount = inRange.length - scheduledCount;
+
+  return (
+    <div className="card">
+      <div className="button-row" style={{ marginTop: 0, justifyContent: 'space-between' }}>
+        <h2 style={{ margin: 0, display: 'flex', alignItems: 'center', gap: 8 }}>
+          <Icon name="chat" size={18} /> Queries by Date Range
+        </h2>
+      </div>
+      <div className="button-row" style={{ marginTop: 8, alignItems: 'flex-end' }}>
+        <div>
+          <label style={{ margin: 0 }}>From</label>
+          <input type="date" value={from} onChange={(e) => setFrom(e.target.value)} />
+        </div>
+        <div>
+          <label style={{ margin: 0 }}>To</label>
+          <input type="date" value={to} onChange={(e) => setTo(e.target.value)} />
+        </div>
+        {(from || to) && (
+          <button className="secondary" onClick={() => { setFrom(''); setTo(''); }}>Clear</button>
+        )}
+      </div>
+      <div className="stat-grid" style={{ marginTop: 12 }}>
+        <StatTile icon="users" label="Total Queries" value={inRange.length} sub={from || to ? 'In selected range' : 'All time'} />
+        <StatTile icon="pin" label="Scheduled" value={scheduledCount} />
+        <StatTile icon="grid" label="Unscheduled" value={unscheduledCount} />
+      </div>
+    </div>
+  );
+}
+
 function StatTile({ icon, label, value, sub }) {
   return (
     <div className="stat-tile">
@@ -77,6 +128,8 @@ function OfficeDashboard({ office }) {
         <StatTile icon="link" label="CVs On File" value={cvsOnFile} sub={`${totalLeads - cvsOnFile} missing/retry`} />
         <StatTile icon="grid" label="Last Application" value={latest ? latest.name : '—'} sub={latest ? formatDate(latest.updated_at) : 'No leads yet'} />
       </div>
+
+      <QueryDateRangeCard leads={leads} />
 
       <div className="card">
         <h2 style={{ margin: '0 0 12px' }}>Recent Leads</h2>
@@ -207,6 +260,8 @@ export default function DashboardOverview({ session, onNavigate }) {
           </>
         )}
       </div>
+
+      {canViewLeads && <QueryDateRangeCard leads={leads} />}
 
       <div className="grid-cards" style={{ gridTemplateColumns: '2fr 1fr' }}>
         <div className="card">

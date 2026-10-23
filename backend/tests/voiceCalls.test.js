@@ -1,4 +1,4 @@
-// The Interview Confirmation Voice Agent's aimsbot-side "brain"
+﻿// The Interview Confirmation Voice Agent's aimsbot-side "brain"
 // (services/voiceCalls.js + routes/voiceCalls.js) - decides who's due for
 // an outbound confirmation call, enforces the 12PM-10PM calling window, the
 // +1hr retry timer, and the 3-attempt cap before flagging a lead for human
@@ -113,7 +113,7 @@ test('getDueCandidates returns a freshly-scheduled candidate (never called yet, 
 });
 
 test('getDueCandidates excludes a lead whose interview_date has already passed', () => {
-  const id = insertLead({ name: 'Past Interview', interviewDate: Date.now() - 30 * 24 * 60 * 60 * 1000 });
+  const id = insertLead({ name: 'Past Interview', interviewDate: INSIDE_WINDOW.getTime() - 30 * 24 * 60 * 60 * 1000 }); // relative to the test's own clock, not the real current date
   const due = voiceCalls.getDueCandidates({ now: INSIDE_WINDOW });
   assert.ok(!due.some((c) => c.candidate_id === String(id)));
 });
@@ -137,14 +137,14 @@ test('recordCallOutcome(CONFIRMED): terminal, no retry, bridges to "called_1st" 
   assert.equal(state.call_flagged_for_human, 0);
 
   const lead = getLead(id);
-  assert.equal(lead.interview_outcome, 'called_1st');
+  assert.deepEqual(JSON.parse(lead.interview_outcome), ['called_1st']);
   assert.equal('call_outcome' in lead, false, '`leads` itself must never gain a call_outcome column - that state lives only in voice_call_state');
 });
 
 test('recordCallOutcome(NOT_INTERESTED): terminal, bridges to "not_interested"', async () => {
   const id = insertLead({ name: 'Declines' });
   await voiceCalls.recordCallOutcome(id, { outcome: 'NOT_INTERESTED', notes: 'No longer interested.' });
-  assert.equal(getLead(id).interview_outcome, 'not_interested');
+  assert.deepEqual(JSON.parse(getLead(id).interview_outcome), ['not_interested']);
   assert.equal(getCallState(id).call_next_attempt_at, null);
 });
 
@@ -159,7 +159,7 @@ test('recordCallOutcome(RESCHEDULE_REQUESTED): auto-books the next available slo
   assert.ok(result.rescheduledTo.interview_time);
 
   const lead = getLead(id);
-  assert.equal(lead.interview_outcome, 'rescheduled');
+  assert.deepEqual(JSON.parse(lead.interview_outcome), ['rescheduled']);
   assert.notEqual(lead.interview_date, before, 'interview_date on the lead itself must actually change, not just be reported back');
 
   const state = getCallState(id);

@@ -1,15 +1,42 @@
 import { Fragment, useEffect, useState } from 'react';
 import { apiFetch, apiDownload, saveBlob } from '../api.js';
 import { formatDateTime as formatDate } from '../timeFormat.js';
-import { supportsFileSystemAccess, startAutoSync, stopAutoSync, resumeAutoSyncOnLoad } from '../localZkbioSync.js';
 import Icon from './Icon.jsx';
 
 const CITIES = ['Faisalabad', 'Lahore', 'Islamabad'];
+
+// Mirrors backend/src/services/tardyPolicy.js DAY_CLASSIFICATIONS exactly
+// (same keys, same order) - the dropdown on each late/absent day letting HR
+// record the actual circumstance.
+const DAY_CLASSIFICATIONS = [
+  { key: 'informed_late', label: 'Informed Late' },
+  { key: 'uninformed_late', label: 'Uninformed Late' },
+  { key: 'informed_absent', label: 'Informed Absent' },
+  { key: 'uninformed_absent', label: 'Uninformed Absent' },
+  { key: 'approved_leave', label: 'Approved Leave' },
+  { key: 'unapproved_leave', label: 'Unapproved Leave' },
+];
 
 function currentMonth() {
   const now = new Date();
   return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
 }
+
+function todayIso() {
+  const now = new Date();
+  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+}
+
+// Admin Staff quick-entry (see the "Admin Staff" card below) is meant for
+// logging TODAY's check-in/check-out as it happens, not backdating a
+// historical record - so there's no date picker, it's always today. No
+// separate Scheduled Start field either - per explicit instruction, an
+// employee's required time isn't one fixed clock time for everyone
+// (real example given: Ali's shift is 1 PM-1 AM one week, 3 PM-3 AM the
+// next). It's bootstrapped from their own first-ever Check In here, then
+// stays fixed day to day - the "New shift" checkbox is how HR logs a real
+// shift change, through this exact same form, never a separate action or
+// a code change (see backend tardyService.js addAdminStaffRecord).
 
 // Builds the repeated ?month=X&month=Y query fragment the backend expects
 // for one or more selected months (see routes/admin.js parseMonthsParam) -
@@ -74,6 +101,16 @@ export default function TardyReport({ session }) {
   // all selected months is combined into one row by the backend, not shown
   // as separate rows per month.
   const [months, setMonths] = useState(() => [currentMonth()]);
+  // Optional custom date range (e.g. 12 Aug to 12 Sep) - when BOTH are set it
+  // replaces the month selection for the summary, Excel export and deletes.
+  const [rangeFrom, setRangeFrom] = useState('');
+  const [rangeTo, setRangeTo] = useState('');
+  const rangeActive = !!rangeFrom && !!rangeTo && rangeFrom <= rangeTo;
+  const rangeInvalid = !!rangeFrom && !!rangeTo && rangeFrom > rangeTo;
+  const selectionQuery = rangeActive ? `from=${rangeFrom}&to=${rangeTo}` : monthsQueryParam(months);
+  const selectionBody = rangeActive ? { from: rangeFrom, to: rangeTo } : months;
+  const selectionLabel = rangeActive ? `${rangeFrom} to ${rangeTo}` : months.join(', ');
+  const editMonth = rangeActive ? rangeFrom.slice(0, 7) : months[0];
   const [pendingMonth, setPendingMonth] = useState(''); // the native <input type="month"> picker's own value, before "Add" is clicked
   const [summary, setSummary] = useState([]);
   const [syncRuns, setSyncRuns] = useState([]);
@@ -86,57 +123,6 @@ export default function TardyReport({ session }) {
   const [editFlagged, setEditFlagged] = useState(false);
   const [savingFlag, setSavingFlag] = useState(false);
   const [expandedKey, setExpandedKey] = useState(null);
-
-  // Sync agent status - visible to EVERY role that can see this tab at all
-  // (root admin sees all offices, restricted_admin/office HR see only their
-  // own), scoped automatically the exact same way /tardy/summary already is
-  // (resolveOfficeScopeFor server-side - an office login always gets back
-  // only its own office's runs no matter what). Normal state is just a
-  // status light - nothing to click. A pairing code/"Connect" button only
-  // ever appears for root admin (matches the backend's requireAdmin on the
-  // regenerate route - HR/restricted_admin can't call it, so they never see
-  // it) on an office that isn't connected yet; once connected, the code
-  // disappears for good unless the key is ever regenerated. Deliberately
-  // lives here, not on the WhatsApp Numbers card - this has nothing to do
-  // with Meta/WhatsApp linking, which is already handled by its own
-  // phone_number_id/WABA id, not a code.
-  const statusCities = isAdmin ? CITIES : isRestrictedAdmin ? session?.offices || [] : session?.office ? [session.office] : [];
-  const [officesForSync, setOfficesForSync] = useState([]); // admin-only: real tardySyncApiKey presence + pairing
-  const [syncHealthAll, setSyncHealthAll] = useState([]);
-  const [pairingCity, setPairingCity] = useState(null);
-  const [pairInfoByCity, setPairInfoByCity] = useState({});
-  const [pairErrorByCity, setPairErrorByCity] = useState({});
-  const [syncNowCity, setSyncNowCity] = useState(null);
-  const [syncNowMessageByCity, setSyncNowMessageByCity] = useState({});
-  // Which offices currently have auto-sync running IN THIS TAB (see
-  // localZkbioSync.js - re-reads the connected local file every 5 minutes on
-  // its own, no more clicking, for as long as this tab stays open).
-  const [autoSyncCities, setAutoSyncCities] = useState(() => new Set());
-
-  // Resume auto-sync on page load for any office it was left running for
-  // (localStorage-remembered) - so reloading the dashboard, or leaving it
-  // open overnight, doesn't silently stop the syncing.
-  useEffect(() => {
-    resumeAutoSyncOnLoad(apiFetch, (cityName, r) => {
-      setAutoSyncCities((prev) => new Set(prev).add(cityName));
-      setSyncNowMessageByCity((prev) => ({
-        ...prev,
-        [cityName]: r.ok
-          ? `Auto-synced ${r.result.recordsSynced} record(s) - ${new Date().toLocaleTimeString()}`
-          : `Auto-sync error: ${r.error.message}`,
-      }));
-    });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
-  function handleStopSync(cityName) {
-    stopAutoSync(cityName);
-    setAutoSyncCities((prev) => {
-      const next = new Set(prev);
-      next.delete(cityName);
-      return next;
-    });
-  }
 
   // Management Personnel list (see backend db/index.js's comment on
   // tardy_management_personnel) - an employee on this list has their tardy
@@ -198,6 +184,89 @@ export default function TardyReport({ session }) {
       load();
     } catch (err) {
       setMpError(err.message);
+    }
+  }
+
+  // Admin Staff attendance (see backend db/index.js's comment on
+  // tardy_admin_staff_records) - staff who never punch ZKBio's biometric
+  // device at all (in every office, not just one), so tardy_daily_records
+  // has no rows for them today. HR enters their check-in/check-out here per
+  // day instead - it feeds into the exact same points calculation as
+  // everyone else and shows up in the summary table above immediately.
+  const [adminStaffRecords, setAdminStaffRecords] = useState([]);
+  const [asError, setAsError] = useState(null);
+  const [asLastAddedNote, setAsLastAddedNote] = useState(null);
+  const [asOffice, setAsOffice] = useState(hasOfficeChoice ? officeChoices[0] || '' : session?.office || '');
+  const [asEmployeeId, setAsEmployeeId] = useState('');
+  const [asCheckIn, setAsCheckIn] = useState('');
+  const [asCheckOut, setAsCheckOut] = useState('');
+  const [asNewShift, setAsNewShift] = useState(false);
+  const [asSaving, setAsSaving] = useState(false);
+
+  function loadAdminStaffRecords() {
+    const query = hasOfficeChoice && city ? `?city=${encodeURIComponent(city)}` : '';
+    apiFetch(`/admin/tardy/admin-staff${query}`)
+      .then((data) => setAdminStaffRecords(data.adminStaffRecords))
+      .catch(() => {});
+  }
+
+  useEffect(loadAdminStaffRecords, [city]);
+
+  // Employee ID plus in/out time is all that's required - the name is
+  // resolved automatically server-side (see backend tardyService.js
+  // resolveAdminStaffName), same "type it once, never again" convention as
+  // Management Personnel above. No separate Scheduled Start field - each
+  // employee's required time is bootstrapped from their own first-ever
+  // Check In here, then stays fixed. When their actual shift changes (e.g.
+  // Ali moving from 1 PM-1 AM to 3 PM-3 AM), check "New shift" and this
+  // Check In becomes their new required time from here on - through this
+  // same form, nothing else to touch.
+  async function addAdminStaffRecord(e) {
+    e.preventDefault();
+    if (!asOffice || !asEmployeeId.trim()) return;
+    setAsSaving(true);
+    setAsError(null);
+    setAsLastAddedNote(null);
+    try {
+      const result = await apiFetch('/admin/tardy/admin-staff', {
+        method: 'POST',
+        body: JSON.stringify({
+          office: asOffice,
+          employeeId: asEmployeeId.trim(),
+          workDate: todayIso(),
+          checkInMinutes: asCheckIn ? timeToMinutes(asCheckIn) : null,
+          checkOutMinutes: asCheckOut ? timeToMinutes(asCheckOut) : null,
+          isNewShift: asNewShift,
+        }),
+      });
+      const nameNote = result.employeeName
+        ? `"${result.employeeName}"`
+        : `no name on file yet for this Employee ID (first time it's been entered here or anywhere already-synced) - it'll show as their ID for now; add it again later once you have a name and every future entry for this ID will pick it up automatically`;
+      const requiredTimeNote = asNewShift
+        ? ` New required time set: ${minutesToTimeLabel(result.scheduledStartMinutes)} - every future entry compares against this until changed again.`
+        : '';
+      setAsLastAddedNote(`Added - ${nameNote}.${requiredTimeNote}`);
+      setAsEmployeeId('');
+      setAsCheckIn('');
+      setAsCheckOut('');
+      setAsNewShift(false);
+      loadAdminStaffRecords();
+      load(); // the summary table's totals for this employee change immediately too
+    } catch (err) {
+      setAsError(err.message);
+    } finally {
+      setAsSaving(false);
+    }
+  }
+
+  async function removeAdminStaffRecord(office, employeeId, workDate) {
+    if (!window.confirm(`Remove this Admin Staff attendance entry for ${employeeId} on ${workDate}? Their tardy points for that day will be removed too.`)) return;
+    try {
+      await apiFetch('/admin/tardy/admin-staff', { method: 'DELETE', body: JSON.stringify({ office, employeeId, workDate }) });
+      loadAdminStaffRecords();
+      load();
+    } catch (err) {
+      setAsError(err.message);
     }
   }
 
@@ -270,119 +339,62 @@ export default function TardyReport({ session }) {
     }
   }
 
-  function loadSyncStatus() {
-    if (!statusCities.length) return;
-    const calls = [apiFetch('/admin/tardy/sync-health')];
-    if (isAdmin) calls.push(apiFetch('/admin/offices'));
-    Promise.all(calls)
-      .then(([healthData, officesData]) => {
-        setSyncHealthAll(healthData.runs);
-        if (officesData) setOfficesForSync(officesData.offices);
-      })
+  // Company holiday (see backend db/index.js's comment on tardy_holidays) -
+  // unlike Day Override above, this is NOT per-office: one date, applies to
+  // every office at once, and fully neutralizes that day (zero points, not
+  // counted as absent either) retroactively, even for attendance already
+  // synced before the holiday was declared - see tardyService.js
+  // getMonthlySummary's holiday overlay. Adding/removing is root-admin-only
+  // on the backend (requireAdmin) since it silently affects offices the
+  // caller may not even have visibility into - the form itself is hidden
+  // for anyone who isn't root admin, read-only list shown instead.
+  const [holidays, setHolidays] = useState([]);
+  const [hDate, setHDate] = useState('');
+  const [hReason, setHReason] = useState('');
+  const [hSaving, setHSaving] = useState(false);
+  const [hError, setHError] = useState(null);
+
+  function loadHolidays() {
+    apiFetch('/admin/tardy/holidays')
+      .then((data) => setHolidays(data.holidays))
       .catch(() => {});
   }
 
-  useEffect(loadSyncStatus, [isAdmin, isRestrictedAdmin, session?.office]);
+  useEffect(loadHolidays, []);
 
-  // "Synced Xm ago" (green) if the most recent run for this city succeeded
-  // within the last hour, "Stale" (amber) if older than that, "Sync issue"
-  // (red) if the most recent run reported errors. "Not connected yet" only
-  // shows when the caller actually knows there's no key at all (root admin,
-  // via officesForSync) - HR/restricted_admin don't get that signal, so a
-  // city with no runs yet just reads "No sync yet" rather than asserting
-  // something they can't actually confirm either way.
-  function syncStatusFor(city, knowsConnection, hasKey) {
-    if (knowsConnection && !hasKey) return { level: 'none', text: 'Not connected yet' };
-    const runsForCity = syncHealthAll.filter((r) => r.office === city).sort((a, b) => b.ranAt - a.ranAt);
-    if (!runsForCity.length) return { level: 'idle', text: 'No sync yet' };
-    const latest = runsForCity[0];
-    const minutesAgo = Math.round((Date.now() - latest.ranAt) / 60000);
-    const agoText = minutesAgo < 60 ? `${minutesAgo}m ago` : `${Math.round(minutesAgo / 60)}h ago`;
-    if (latest.errors.length > 0) return { level: 'error', text: `Sync issue (${agoText})` };
-    if (minutesAgo <= 60) return { level: 'ok', text: `Synced ${agoText}` };
-    return { level: 'stale', text: `Stale - last synced ${agoText}` };
-  }
-
-  // ONE button, one meaning: in a browser that can read local files
-  // (Chrome/Edge), clicking this asks for file access once (if not already
-  // granted) and, from that point on, keeps re-syncing itself every 5
-  // minutes automatically - no second "auto-sync" button needed, since
-  // nobody would ever want a one-time-only sync instead of an ongoing one.
-  // Falls back to nudging an already-running separate background agent only
-  // on browsers that can't read local files directly at all.
-  async function handleSyncNow(city) {
-    if (!supportsFileSystemAccess()) {
-      setSyncNowCity(city);
-      setSyncNowMessageByCity((prev) => ({ ...prev, [city]: null }));
-      try {
-        await apiFetch('/admin/tardy/sync-now', { method: 'POST', body: JSON.stringify({ office: city }) });
-        setSyncNowMessageByCity((prev) => ({
-          ...prev,
-          [city]: "This browser can't read local files directly - sync requested from the background agent instead, if one is running.",
-        }));
-      } catch (err) {
-        setSyncNowMessageByCity((prev) => ({ ...prev, [city]: err.message }));
-      } finally {
-        setSyncNowCity(null);
-      }
-      return;
-    }
-
-    if (autoSyncCities.has(city)) return; // already running - nothing to do
-    setSyncNowCity(city);
-    setAutoSyncCities((prev) => new Set(prev).add(city));
+  async function addHoliday(e) {
+    e.preventDefault();
+    if (!hDate) return;
+    setHSaving(true);
+    setHError(null);
     try {
-      startAutoSync(city, apiFetch, (r) => {
-        // AbortError only ever happens on the very first attempt (later
-        // cycles never re-open the picker - see localZkbioSync.js's
-        // firstRun flag) - it means HR closed the folder picker without
-        // choosing anything, not a real failure. Don't leave the UI stuck
-        // showing "auto-syncing" for a connection that never actually
-        // completed - revert to a plain, retryable "Sync Now" button.
-        if (!r.ok && r.error.name === 'AbortError') {
-          handleStopSync(city);
-          setSyncNowMessageByCity((prev) => ({ ...prev, [city]: null }));
-          setSyncNowCity(null);
-          return;
-        }
-        setSyncNowMessageByCity((prev) => ({
-          ...prev,
-          [city]: r.ok
-            ? `Synced ${r.result.recordsSynced} record(s) - last at ${new Date().toLocaleTimeString()}`
-            : r.message || r.error.message,
-        }));
-        if (r.ok) load();
-        setSyncNowCity(null);
-      });
+      await apiFetch('/admin/tardy/holidays', { method: 'POST', body: JSON.stringify({ workDate: hDate, reason: hReason.trim() }) });
+      setHDate('');
+      setHReason('');
+      loadHolidays();
+      load(); // every office's affected employees' totals for that day change immediately
     } catch (err) {
-      setAutoSyncCities((prev) => {
-        const next = new Set(prev);
-        next.delete(city);
-        return next;
-      });
-      setSyncNowMessageByCity((prev) => ({ ...prev, [city]: err.message }));
-      setSyncNowCity(null);
-    }
-  }
-
-  async function handleGeneratePairingCode(city) {
-    setPairingCity(city);
-    setPairErrorByCity((prev) => ({ ...prev, [city]: null }));
-    try {
-      const result = await apiFetch(`/admin/offices/${city}/tardy-sync-key/regenerate`, { method: 'POST' });
-      setPairInfoByCity((prev) => ({ ...prev, [city]: { code: result.pairingCode, expiresAt: result.pairingCodeExpiresAt } }));
-      loadSyncStatus();
-    } catch (err) {
-      setPairErrorByCity((prev) => ({ ...prev, [city]: err.message }));
+      setHError(err.message);
     } finally {
-      setPairingCity(null);
+      setHSaving(false);
+    }
+  }
+
+  async function removeHoliday(workDate) {
+    if (!window.confirm(`Remove the company holiday on ${workDate}? Tardy/absence for that day will go back to normal for every office.`)) return;
+    try {
+      await apiFetch('/admin/tardy/holidays', { method: 'DELETE', body: JSON.stringify({ workDate }) });
+      loadHolidays();
+      load();
+    } catch (err) {
+      setHError(err.message);
     }
   }
 
   function load() {
     setLoading(true);
     setError(null);
-    const query = `?${monthsQueryParam(months)}${hasOfficeChoice && city ? `&city=${encodeURIComponent(city)}` : ''}`;
+    const query = `?${selectionQuery}${hasOfficeChoice && city ? `&city=${encodeURIComponent(city)}` : ''}`;
     Promise.all([
       apiFetch(`/admin/tardy/summary${query}`),
       apiFetch(`/admin/tardy/sync-health${hasOfficeChoice && city ? `?city=${encodeURIComponent(city)}` : ''}`),
@@ -396,7 +408,7 @@ export default function TardyReport({ session }) {
   }
 
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  useEffect(load, [city, months.join(',')]); // stable string dep - `months` is a new array reference every render
+  useEffect(load, [city, months.join(','), rangeActive ? `${rangeFrom}|${rangeTo}` : '']); // stable string dep - `months` is a new array reference every render
 
   // Removes one month from the selection - per explicit instruction, a
   // double-click on the chip does this (a single click on its own "x" also
@@ -411,7 +423,7 @@ export default function TardyReport({ session }) {
     setDownloading(true);
     setError(null);
     try {
-      const query = `?${monthsQueryParam(months)}${hasOfficeChoice && city ? `&city=${encodeURIComponent(city)}` : ''}`;
+      const query = `?${selectionQuery}${hasOfficeChoice && city ? `&city=${encodeURIComponent(city)}` : ''}`;
       const { blob, filename } = await apiDownload(`/admin/tardy/export${query}`);
       saveBlob(blob, filename);
     } catch (err) {
@@ -430,14 +442,14 @@ export default function TardyReport({ session }) {
     const officeLabel = hasOfficeChoice ? (city || (isAdmin ? 'All cities' : 'all your offices')) : session.office;
     if (
       !window.confirm(
-        `Permanently delete ALL tardy records for ${officeLabel}, ${months.join(', ')} (${summary.length} employee${summary.length === 1 ? '' : 's'})? This cannot be undone.`
+        `Permanently delete ALL tardy records for ${officeLabel}, ${selectionLabel} (${summary.length} employee${summary.length === 1 ? '' : 's'})? This cannot be undone.`
       )
     )
       return;
     setDeletingAll(true);
     setError(null);
     try {
-      const query = `?${monthsQueryParam(months)}${hasOfficeChoice && city ? `&city=${encodeURIComponent(city)}` : ''}`;
+      const query = `?${selectionQuery}${hasOfficeChoice && city ? `&city=${encodeURIComponent(city)}` : ''}`;
       await apiFetch(`/admin/tardy/records/all${query}`, { method: 'DELETE' });
       load();
     } catch (err) {
@@ -464,7 +476,7 @@ export default function TardyReport({ session }) {
     try {
       await apiFetch('/admin/tardy/points-overrides', {
         method: 'POST',
-        body: JSON.stringify({ office: row.office, employeeId: row.employeeId, month: months[0], overridePoints: newPoints }),
+        body: JSON.stringify({ office: row.office, employeeId: row.employeeId, month: editMonth, overridePoints: newPoints }),
       });
       load();
     } catch (err) {
@@ -477,7 +489,7 @@ export default function TardyReport({ session }) {
     try {
       await apiFetch('/admin/tardy/points-overrides', {
         method: 'DELETE',
-        body: JSON.stringify({ office: row.office, employeeId: row.employeeId, month: months[0] }),
+        body: JSON.stringify({ office: row.office, employeeId: row.employeeId, month: editMonth }),
       });
       load();
     } catch (err) {
@@ -515,6 +527,22 @@ export default function TardyReport({ session }) {
     }
   }
 
+  // The classification dropdown on each late/absent day - `classification`
+  // is one of DAY_CLASSIFICATIONS' keys above, or '' to clear it back to
+  // unclassified. Purely descriptive - never touches points/minutesLate.
+  async function setDayClassification(row, workDate, classification) {
+    setError(null);
+    try {
+      await apiFetch('/admin/tardy/day-classification', {
+        method: 'PATCH',
+        body: JSON.stringify({ office: row.office, employeeId: row.employeeId, workDate, classification: classification || null }),
+      });
+      load();
+    } catch (err) {
+      setError(err.message);
+    }
+  }
+
   // Flags/notes are stored per-month (see backend tardy_monthly_flags), so
   // when more than one month is selected, this edits the EARLIEST one -
   // the "Edit" form makes that explicit so it's never silently ambiguous
@@ -524,7 +552,7 @@ export default function TardyReport({ session }) {
     try {
       await apiFetch('/admin/tardy/flag', {
         method: 'PATCH',
-        body: JSON.stringify({ office: row.office, employeeId: row.employeeId, month: months[0], flagged: editFlagged, notes: editNotes }),
+        body: JSON.stringify({ office: row.office, employeeId: row.employeeId, month: editMonth, flagged: editFlagged, notes: editNotes }),
       });
       setEditingKey(null);
       load();
@@ -544,14 +572,14 @@ export default function TardyReport({ session }) {
   async function deleteRow(row) {
     if (
       !window.confirm(
-        `Permanently delete ${row.employeeName || row.employeeId}'s tardy records for ${months.join(', ')}? This cannot be undone.`
+        `Permanently delete ${row.employeeName || row.employeeId}'s tardy records for ${selectionLabel}? This cannot be undone.`
       )
     )
       return;
     try {
       await apiFetch('/admin/tardy/records', {
         method: 'DELETE',
-        body: JSON.stringify({ office: row.office, employeeId: row.employeeId, month: months }),
+        body: JSON.stringify({ office: row.office, employeeId: row.employeeId, month: selectionBody }),
       });
       load();
     } catch (err) {
@@ -563,94 +591,6 @@ export default function TardyReport({ session }) {
 
   return (
     <>
-      {statusCities.length > 0 && (
-        <div className="card">
-          <h2 style={{ margin: 0 }}>Sync Agent Status</h2>
-          <p className="muted" style={{ margin: '4px 0 12px' }}>
-            Whether {statusCities.length > 1 ? 'each office\'s' : `${statusCities[0]}'s`} local sync agent is actively
-            pushing attendance data.
-          </p>
-          {statusCities.map((cityName) => {
-            const officeEntry = officesForSync.find((o) => o.city === cityName);
-            const status = syncStatusFor(cityName, isAdmin, !!officeEntry?.tardySyncApiKey);
-            const badgeClass = status.level === 'ok' ? 'success' : status.level === 'error' ? 'error' : 'neutral';
-            const icon = status.level === 'ok' ? '🟢' : status.level === 'error' ? '🔴' : status.level === 'stale' ? '🟡' : '⚪';
-            return (
-              <div key={cityName} style={{ marginBottom: 10 }}>
-                <div className="button-row" style={{ marginTop: 0, alignItems: 'center' }}>
-                  <strong style={{ minWidth: 100 }}>{cityName}</strong>
-                  <span className={`badge ${badgeClass}`}>{icon} {status.text}</span>
-                  {/* Only root admin can regenerate a key (backend requireAdmin) - HR/
-                      restricted_admin just see the light, never this button. */}
-                  {isAdmin && status.level === 'none' && (
-                    <button className="secondary" onClick={() => handleGeneratePairingCode(cityName)} disabled={pairingCity === cityName}>
-                      {pairingCity === cityName ? 'Generating…' : 'Connect This Office'}
-                    </button>
-                  )}
-                  {/* ONE button. In a browser that can read local files
-                      directly (Chrome/Edge): first click asks HR to pick the
-                      TimeNet.db file itself, once - confirmed the real
-                      export always lands at the same filename/location
-                      (ZKBio updates it in place), so what's remembered is a
-                      pointer to that location, not a frozen snapshot: every
-                      sync re-reads whatever is CURRENTLY there. Once
-                      running, this becomes a status + Stop control instead
-                      of a clickable button. Falls back to nudging an
-                      already-paired background agent only on browsers that
-                      can't do this at all. */}
-                  {autoSyncCities.has(cityName) ? (
-                    <span className="badge success" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                      🟢 Auto-syncing (every 5 min)
-                      <button className="secondary" style={{ padding: '2px 8px', fontSize: 11 }} onClick={() => handleStopSync(cityName)}>
-                        Stop
-                      </button>
-                    </span>
-                  ) : (
-                    (supportsFileSystemAccess() || status.level !== 'none') && (
-                      <button
-                        className="secondary"
-                        title={
-                          supportsFileSystemAccess()
-                            ? 'Pick the TimeNet.db file (once) - it then keeps re-reading that same file automatically every 5 minutes, always picking up whatever is currently saved there.'
-                            : "Ask this office's sync agent to run early instead of waiting for its normal interval"
-                        }
-                        onClick={() => handleSyncNow(cityName)}
-                        disabled={syncNowCity === cityName}
-                      >
-                        {syncNowCity === cityName ? 'Syncing…' : '🔄 Sync Now'}
-                      </button>
-                    )
-                  )}
-                </div>
-                {syncNowMessageByCity[cityName] && (
-                  <p className="status-line" style={{ margin: '4px 0 0' }}>{syncNowMessageByCity[cityName]}</p>
-                )}
-                {pairErrorByCity[cityName] && <p className="status-line error">{pairErrorByCity[cityName]}</p>}
-                {pairInfoByCity[cityName] && (
-                  <div className="status-line success" style={{ display: 'block' }}>
-                    <div>
-                      Pairing code: <strong style={{ fontSize: '1.05em', letterSpacing: '0.06em' }}>
-                        {pairInfoByCity[cityName].code.slice(0, 4)}-{pairInfoByCity[cityName].code.slice(4)}
-                      </strong>
-                    </div>
-                    <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>
-                      Expires at {new Date(pairInfoByCity[cityName].expiresAt).toLocaleTimeString()}. On the {cityName}
-                      office's sync agent PC, inside the aimstech-tardy-sync-agent folder, run:
-                    </div>
-                    <code style={{ display: 'block', marginTop: 4, fontSize: 12 }}>
-                      npm run pair -- {pairInfoByCity[cityName].code}
-                    </code>
-                    <div className="muted" style={{ fontSize: 11, marginTop: 4 }}>
-                      One-time setup only - once connected, this office just shows a status light from here on.
-                    </div>
-                  </div>
-                )}
-              </div>
-            );
-          })}
-        </div>
-      )}
-
       <div className="card">
         <h2 style={{ margin: 0 }}>Management Personnel</h2>
         <p className="muted" style={{ margin: '4px 0 12px' }}>
@@ -713,10 +653,101 @@ export default function TardyReport({ session }) {
       </div>
 
       <div className="card">
+        <h2 style={{ margin: 0 }}>Admin Staff</h2>
+        <p className="muted" style={{ margin: '4px 0 12px' }}>
+          For staff who don't punch ZKBio's biometric device at all (so they'd otherwise never get any tardy points) -
+          just enter their Employee ID and today's check-in/check-out. Their name is picked up automatically once
+          it's on file, and their required time is set from their very first Check In here (no fixed clock time for
+          everyone - each employee's own first entry becomes their baseline). If their actual shift changes later
+          (e.g. moving from a 1 PM start to a 3 PM start), tick "New shift" so this Check In becomes their new
+          required time going forward. Points are calculated the same way as everyone else and appear in the summary
+          above immediately.
+        </p>
+
+        <form onSubmit={addAdminStaffRecord} style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'flex-end' }}>
+          {hasOfficeChoice && (
+            <div>
+              <label style={{ display: 'block', fontSize: 11.5, margin: '0 0 3px' }}>Office</label>
+              <select value={asOffice} onChange={(e) => setAsOffice(e.target.value)} style={{ minWidth: 120 }}>
+                {officeChoices.map((c) => (
+                  <option key={c} value={c}>{c}</option>
+                ))}
+              </select>
+            </div>
+          )}
+          <div>
+            <label style={{ display: 'block', fontSize: 11.5, margin: '0 0 3px' }}>Employee ID</label>
+            <input type="text" placeholder="Employee ID" value={asEmployeeId} onChange={(e) => setAsEmployeeId(e.target.value)} style={{ width: 110 }} required />
+          </div>
+          <div>
+            <label style={{ display: 'block', fontSize: 11.5, margin: '0 0 3px' }}>Check In</label>
+            <input type="time" value={asCheckIn} onChange={(e) => setAsCheckIn(e.target.value)} title="Leave blank if they didn't come in at all today" />
+          </div>
+          <div>
+            <label style={{ display: 'block', fontSize: 11.5, margin: '0 0 3px' }}>Check Out</label>
+            <input type="time" value={asCheckOut} onChange={(e) => setAsCheckOut(e.target.value)} title="For reference only - doesn't affect tardy points" />
+          </div>
+          <label className="checkbox-row" style={{ margin: 0, fontSize: 12.5 }}>
+            <input type="checkbox" checked={asNewShift} onChange={(e) => setAsNewShift(e.target.checked)} />
+            New shift
+          </label>
+          <button type="submit" disabled={asSaving || !asEmployeeId.trim() || (asNewShift && !asCheckIn)}>
+            {asSaving ? 'Adding…' : '+ Add'}
+          </button>
+        </form>
+        {asNewShift && (
+          <p className="muted" style={{ fontSize: 12, margin: '4px 0 0' }}>
+            "New shift" checked - Check In here will become {asEmployeeId.trim() || 'this employee'}'s new required time from now on (e.g. moving from a 1 PM shift to a 3 PM shift).
+          </p>
+        )}
+        {asError && <p className="status-line error">{asError}</p>}
+        {asLastAddedNote && <p className="status-line success">{asLastAddedNote}</p>}
+
+        {adminStaffRecords.length === 0 ? (
+          <p className="muted" style={{ marginTop: 10 }}>No Admin Staff attendance entered yet.</p>
+        ) : (
+          <table style={{ marginTop: 10 }}>
+            <thead>
+              <tr>
+                <th>Date</th>
+                <th>Employee ID</th>
+                <th>Name</th>
+                {hasOfficeChoice && <th>Office</th>}
+                <th>Required Time</th>
+                <th>Check In</th>
+                <th>Check Out</th>
+                <th></th>
+              </tr>
+            </thead>
+            <tbody>
+              {adminStaffRecords.map((r) => (
+                <tr key={`${r.office}::${r.employeeId}::${r.workDate}`}>
+                  <td>{r.workDate}</td>
+                  <td>{r.employeeId}</td>
+                  <td>{r.employeeName || <span className="muted">—</span>}</td>
+                  {hasOfficeChoice && <td>{r.office}</td>}
+                  <td>{minutesToTimeLabel(r.scheduledStartMinutes)}</td>
+                  <td>{r.checkInMinutes != null ? minutesToTimeLabel(r.checkInMinutes) : <span className="muted">No punch</span>}</td>
+                  <td>{r.checkOutMinutes != null ? minutesToTimeLabel(r.checkOutMinutes) : <span className="muted">—</span>}</td>
+                  <td>
+                    <button className="secondary" onClick={() => removeAdminStaffRecord(r.office, r.employeeId, r.workDate)}>
+                      Remove
+                    </button>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+      </div>
+
+      <div className="card">
         <h2 style={{ margin: 0 }}>Day Override (rainy day, etc.)</h2>
         <p className="muted" style={{ margin: '4px 0 12px' }}>
-          For one specific office+day, waives tardy points for anyone who punches in AT OR BEFORE the grace time you
-          set - arrivals after it still score normally, even on an overridden day. Takes effect immediately.
+          For one specific office+day, makes that day a FRESH DAY starting at the time you set below - anyone who
+          punches in at or before it is fully on-time, and anyone after it is scored against THAT time, not the
+          original shift start (e.g. a shift that normally starts 3:00 PM, overridden to 3:30 PM, then scores a 4:15
+          PM arrival as 45 min late, not 75). Takes effect immediately, even for attendance already synced.
         </p>
 
         <form onSubmit={addDayOverride} className="button-row" style={{ marginTop: 0, flexWrap: 'wrap', gap: 8, alignItems: 'flex-end' }}>
@@ -784,6 +815,66 @@ export default function TardyReport({ session }) {
       </div>
 
       <div className="card">
+        <h2 style={{ margin: 0 }}>Company Holiday</h2>
+        <p className="muted" style={{ margin: '4px 0 12px' }}>
+          For a day the company gives EVERY office off (unplanned or planned) - fully clears tardy/absent for that
+          date for every employee, even if attendance already synced before the holiday was declared. Removing it
+          restores normal calculation. Sunday is already off by default - this is only for extra days.
+        </p>
+
+        {isAdmin ? (
+          <form onSubmit={addHoliday} className="button-row" style={{ marginTop: 0, flexWrap: 'wrap', gap: 8, alignItems: 'flex-end' }}>
+            <div>
+              <label style={{ margin: 0 }}>Date</label>
+              <input type="date" value={hDate} onChange={(e) => setHDate(e.target.value)} required />
+            </div>
+            <input
+              type="text"
+              placeholder="Reason (e.g. Company anniversary)"
+              value={hReason}
+              onChange={(e) => setHReason(e.target.value)}
+              style={{ width: 220 }}
+            />
+            <button type="submit" disabled={hSaving || !hDate}>
+              {hSaving ? 'Saving…' : '+ Add Holiday'}
+            </button>
+          </form>
+        ) : (
+          <p className="muted" style={{ marginTop: 0 }}>Only the root admin can add/remove company holidays - shown here for reference.</p>
+        )}
+        {hError && <p className="status-line error">{hError}</p>}
+
+        {holidays.length === 0 ? (
+          <p className="muted" style={{ marginTop: 10 }}>No company holidays added yet.</p>
+        ) : (
+          <table style={{ marginTop: 10 }}>
+            <thead>
+              <tr>
+                <th>Date</th>
+                <th>Reason</th>
+                {isAdmin && <th></th>}
+              </tr>
+            </thead>
+            <tbody>
+              {holidays.map((h) => (
+                <tr key={h.workDate}>
+                  <td>{h.workDate}</td>
+                  <td>{h.reason || <span className="muted">—</span>}</td>
+                  {isAdmin && (
+                    <td>
+                      <button className="secondary" onClick={() => removeHoliday(h.workDate)}>
+                        Remove
+                      </button>
+                    </td>
+                  )}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+      </div>
+
+      <div className="card">
       <div className="button-row" style={{ marginTop: 0, justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}>
         <h2 style={{ margin: 0 }}>Tardy Points{!hasOfficeChoice && ` — ${session.office}`}</h2>
         <div style={{ display: 'flex', gap: 10, alignItems: 'flex-end', flexWrap: 'wrap' }}>
@@ -837,6 +928,22 @@ export default function TardyReport({ session }) {
               />
             </div>
           </div>
+          <div>
+            <label style={{ margin: 0 }}>Custom date range</label>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+              <input type="date" value={rangeFrom} max={rangeTo || undefined} onChange={(e) => setRangeFrom(e.target.value)} title="From date" style={{ width: 140 }} />
+              <span className="muted">to</span>
+              <input type="date" value={rangeTo} min={rangeFrom || undefined} onChange={(e) => setRangeTo(e.target.value)} title="To date" style={{ width: 140 }} />
+              {(rangeFrom || rangeTo) && (
+                <button type="button" className="secondary" onClick={() => { setRangeFrom(''); setRangeTo(''); }} title="Clear the date range and go back to month(s)">
+                  Clear
+                </button>
+              )}
+            </div>
+            {rangeActive && <span className="muted" style={{ fontSize: 11 }}>Showing {rangeFrom} to {rangeTo} (overrides month selection)</span>}
+            {rangeInvalid && <span className="status-line error" style={{ fontSize: 11 }}>From date is after To date</span>}
+            {(!!rangeFrom !== !!rangeTo) && <span className="muted" style={{ fontSize: 11 }}>Pick both dates to apply</span>}
+          </div>
           <button className="secondary" onClick={handleDownload} disabled={downloading}>
             {downloading ? 'Preparing…' : '📊 Download Excel'}
           </button>
@@ -885,7 +992,7 @@ export default function TardyReport({ session }) {
                 {summary.length === 0 && (
                   <tr>
                     <td colSpan={hasOfficeChoice ? 10 : 9} className="muted">
-                      No attendance data synced for {months.length > 1 ? 'these months' : 'this month'} yet.
+                      No attendance data synced for {rangeActive ? 'this date range' : months.length > 1 ? 'these months' : 'this month'} yet.
                     </td>
                   </tr>
                 )}
@@ -900,14 +1007,15 @@ export default function TardyReport({ session }) {
                         <td>{row.employeeName || <span className="muted">Unnamed</span>}</td>
                         {hasOfficeChoice && <td>{row.office}</td>}
                         <td>
-                          {row.lateInstances > 0 ? (
+                          {row.lateInstances > 0 || (row.lateDays || []).length > 0 ? (
                             <button
                               className="secondary"
                               style={{ fontSize: 12.5, padding: '2px 8px' }}
                               onClick={() => setExpandedKey(isExpanded ? null : key)}
                               title="Show the exact dates and times"
                             >
-                              {row.lateInstances} {isExpanded ? '▲' : '▼'}
+                              {row.lateInstances}
+                              {row.lateInstances === 0 || (row.lateDays || []).some((d) => d.noPunch) ? ` (${(row.lateDays || []).filter((d) => d.noPunch).length} absent)` : ''} {isExpanded ? '▲' : '▼'}
                             </button>
                           ) : (
                             0
@@ -927,8 +1035,8 @@ export default function TardyReport({ session }) {
                         <td style={{ minWidth: 220 }}>
                           {isEditing ? (
                             <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                              {months.length > 1 && (
-                                <span className="muted" style={{ fontSize: 11 }}>Editing the flag/note for {months[0]} only</span>
+                              {(months.length > 1 || rangeActive) && (
+                                <span className="muted" style={{ fontSize: 11 }}>Editing the flag/note for {editMonth} only</span>
                               )}
                               <label className="checkbox-row" style={{ margin: 0 }}>
                                 <input type="checkbox" checked={editFlagged} onChange={(e) => setEditFlagged(e.target.checked)} />
@@ -952,7 +1060,7 @@ export default function TardyReport({ session }) {
                           <button
                             className="secondary"
                             style={{ display: 'flex', alignItems: 'center', color: 'var(--danger)' }}
-                            title={`Permanently delete this employee's tardy records for ${months.join(', ')}`}
+                            title={`Permanently delete this employee's tardy records for ${selectionLabel}`}
                             onClick={() => deleteRow(row)}
                           >
                             <Icon name="trash" size={15} />
@@ -962,24 +1070,27 @@ export default function TardyReport({ session }) {
                       {isExpanded && (
                         <tr key={`${key}-detail`}>
                           <td colSpan={hasOfficeChoice ? 10 : 9} style={{ background: 'var(--accent-soft)', padding: '10px 16px' }}>
-                            <strong style={{ fontSize: 12.5 }}>Late dates for {row.employeeName || row.employeeId}:</strong>
+                            <strong style={{ fontSize: 12.5 }}>Late / Absent dates for {row.employeeName || row.employeeId}:</strong>
                             <table style={{ marginTop: 6, fontSize: 12.5 }}>
                               <thead>
                                 <tr>
                                   <th>Date</th>
+                                  <th>Status</th>
                                   <th>Scheduled Start</th>
                                   <th>Actual Arrival</th>
                                   <th>Minutes Late</th>
                                   <th>Points</th>
+                                  <th>Classification</th>
                                 </tr>
                               </thead>
                               <tbody>
                                 {(row.lateDays || []).map((d) => (
                                   <tr key={d.workDate}>
                                     <td>{d.workDate}</td>
+                                    <td>{d.noPunch ? 'Absent' : 'Late'}</td>
                                     <td>{d.scheduledStartTime}</td>
-                                    <td>{d.actualPunchTime}</td>
-                                    <td>{d.minutesLate}</td>
+                                    <td>{d.noPunch ? <span className="muted">No punch</span> : d.actualPunchTime}</td>
+                                    <td>{d.noPunch ? '' : d.minutesLate}</td>
                                     <td>
                                       <PointsCell
                                         value={d.points}
@@ -987,6 +1098,18 @@ export default function TardyReport({ session }) {
                                         onCommit={(v) => saveDailyPointsOverride(row, d.workDate, v)}
                                         onClear={() => clearDailyPointsOverride(row, d.workDate)}
                                       />
+                                    </td>
+                                    <td>
+                                      <select
+                                        value={d.classification || ''}
+                                        onChange={(e) => setDayClassification(row, d.workDate, e.target.value)}
+                                        style={{ fontSize: 12, padding: '2px 4px' }}
+                                      >
+                                        <option value="">Not classified</option>
+                                        {DAY_CLASSIFICATIONS.map((c) => (
+                                          <option key={c.key} value={c.key}>{c.label}</option>
+                                        ))}
+                                      </select>
                                     </td>
                                   </tr>
                                 ))}

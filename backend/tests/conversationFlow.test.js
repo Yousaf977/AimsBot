@@ -19,7 +19,7 @@ const tmpDbPath = path.join(os.tmpdir(), `aimsbot-test-${Date.now()}.db`);
 process.env.AIMSBOT_DB_PATH = tmpDbPath;
 process.env.GROQ_API_KEY = ''; // force llm module's own fallback off; we mock it directly below
 
-const { db } = require('../src/db');
+const { db, setConfig } = require('../src/db');
 const whatsapp = require('../src/services/whatsapp');
 const metaMessaging = require('../src/services/metaMessaging');
 const googleSheets = require('../src/services/googleSheets');
@@ -32,26 +32,27 @@ const { nextInterviewDate, nextInterviewDayAfter } = require('../src/utils/dates
 
 // --- Test doubles -----------------------------------------------------------
 
-const outbox = []; // { office, to, body }
-whatsapp.sendText = async (office, to, body) => {
-  outbox.push({ office, to, body });
+const outbox = []; // { office, to, body, override } - override is the secondary-number { phoneNumberId, accessToken } used, if any
+whatsapp.sendText = async (office, to, body, override) => {
+  outbox.push({ office, to, body, override });
   return { messages: [{ id: 'mock' }] };
 };
 // Interactive sends are captured into the same outbox (as their body text)
 // so existing assertions against lastReply()/outbox still see the
 // equivalent message content regardless of whether it went out as plain
 // text or as buttons/a list.
-whatsapp.sendInteractiveButtons = async (office, to, { body }) => {
-  outbox.push({ office, to, body });
+whatsapp.sendInteractiveButtons = async (office, to, { body }, override) => {
+  outbox.push({ office, to, body, override });
   return { messages: [{ id: 'mock' }] };
 };
-whatsapp.sendInteractiveList = async (office, to, { body }) => {
-  outbox.push({ office, to, body });
+whatsapp.sendInteractiveList = async (office, to, { body }, override) => {
+  outbox.push({ office, to, body, override });
   return { messages: [{ id: 'mock' }] };
 };
-whatsapp.downloadMedia = async (office, mediaId) => ({
+whatsapp.downloadMedia = async (office, mediaId, override) => ({
   buffer: Buffer.from('fake-file-bytes'),
   mimeType: mediaId.includes('jpg') ? 'image/jpeg' : 'application/pdf',
+  _override: override,
 });
 
 const metaOutbox = []; // { channel, to, body } - Messenger/Instagram sends
@@ -1036,4 +1037,229 @@ test('Instagram "Hi" is routed independently of WhatsApp/Messenger conversations
   // Confirms channel-prefixing keeps this a totally separate conversation
   // from the Messenger one that used the same raw platform ID.
   assert.equal(convo.application_completed, 0);
+});
+
+// --- Candidate questions during an application (campaign-critical) ---------
+// A question the bot can't answer while it is waiting for a field must NOT be
+// treated as that field's answer - previously it burned the retry ladder and
+// the candidate got booked for an interview with their question unanswered.
+
+test('an unanswerable question mid-application is deferred: field stays pending, NO interview booked, chat flagged for HR', async () => {
+  const from = '923007770001';
+  await handleIncomingMessage({ officeCity: 'Lahore', from, text: 'Applying For Job', media: null });
+  await handleIncomingMessage({ officeCity: 'Lahore', from, text: 'Deferral Test Candidate', media: null });
+  let convo = db.prepare('SELECT * FROM conversations WHERE contact_id = ?').get('+923007770001');
+  assert.equal(convo.stage, STAGES.APPLY_EMAIL, 'precondition: bot is waiting for the email address');
+
+  await handleIncomingMessage({ officeCity: 'Lahore', from, text: 'do I need to bring my CNIC on the day?', media: null });
+  const reply = lastReply();
+  assert.match(reply, /passed it to our team/, 'candidate is told honestly that a person will answer');
+  assert.match(reply, /email/i, 'the pending field is asked for again');
+
+  convo = db.prepare('SELECT * FROM conversations WHERE contact_id = ?').get('+923007770001');
+  assert.equal(convo.stage, STAGES.APPLY_EMAIL, 'the question must not advance or consume the email step');
+  assert.equal(convo.escalation_pending, 1, 'HR is flagged to answer it');
+  assert.equal(convo.application_completed, 0, 'no application completed');
+  const lead = db.prepare("SELECT interview_date FROM leads WHERE phone = '+923007770001'").get();
+  assert.equal(lead, undefined, 'no lead / interview created while the question is unanswered');
+});
+
+test('an unanswerable question at the MAIN MENU keeps the plain "couldn\'t understand" fallback (no HR escalation)', async () => {
+  const from = '923007770002';
+  await handleIncomingMessage({ officeCity: 'Islamabad', from, text: 'menu', media: null });
+  await handleIncomingMessage({ officeCity: 'Islamabad', from, text: 'what is the weather like on mars today?', media: null });
+  assert.match(lastReply(), /couldn't quite understand/);
+  const convo = db.prepare('SELECT * FROM conversations WHERE contact_id = ?').get('+923007770002');
+  assert.equal(convo.escalation_pending, 0);
+});
+
+test('salary answers are PER OFFICE when offices pay different amounts for the same role (all 3 cities listed)', async () => {
+  const original = JSON.parse(JSON.stringify(companyInfo.getKnowledge()));
+  try {
+    const k = JSON.parse(JSON.stringify(original));
+    k.offices.Faisalabad.roles = { [k.openRoles[0].title]: { salary: 52000 } };
+    k.offices.Lahore.roles = { [k.openRoles[0].title]: { salary: 47000 } };
+    k.offices.Islamabad.roles = { [k.openRoles[0].title]: { salary: 60000 } };
+    companyInfo.updateKnowledge(k);
+
+    await handleIncomingMessage({ officeCity: 'Lahore', from: '923007770003', text: 'menu', media: null });
+    await handleIncomingMessage({ officeCity: 'Lahore', from: '923007770003', text: '4', media: null });
+    const reply = lastReply();
+    assert.match(reply, /Faisalabad - .*PKR 52000/);
+    assert.match(reply, /Lahore - .*PKR 47000/);
+    assert.match(reply, /Islamabad - .*PKR 60000/);
+  } finally {
+    companyInfo.updateKnowledge(original);
+  }
+});
+
+test('interview invite uses the CURRENT shift hours from Company Info, not a hardcoded value - a real glitch found live', async () => {
+  const original = JSON.parse(JSON.stringify(companyInfo.getKnowledge()));
+  try {
+    const k = JSON.parse(JSON.stringify(original));
+    k.offices.Islamabad.roles = { [k.openRoles[0].title]: { workingHours: '11:00 AM to 8:00 PM, Monday to Saturday' } };
+    companyInfo.updateKnowledge(k);
+
+    await completeApplication({
+      officeCity: 'Islamabad',
+      from: '923007770010',
+      name: 'Shift Hours Test',
+      email: 'shifttest@example.com',
+      citySelection: '3', // Islamabad
+      mediaType: 'document',
+    });
+
+    const reply = lastReply();
+    assert.match(reply, /11:00 AM to 8:00 PM, Monday to Saturday/, 'the invite must quote the NEW hours set in Company Info');
+    assert.doesNotMatch(reply, /3:00 PM to 12:00 AM/, 'the invite must NOT quote the old hardcoded default once Company Info has a different value');
+  } finally {
+    companyInfo.updateKnowledge(original);
+  }
+});
+
+test('"already have an interview" reminder also uses the current shift hours, not the hardcoded default', async () => {
+  const original = JSON.parse(JSON.stringify(companyInfo.getKnowledge()));
+  try {
+    const k = JSON.parse(JSON.stringify(original));
+    k.offices.Lahore.roles = { [k.openRoles[0].title]: { workingHours: '9:00 AM to 6:00 PM, Monday to Saturday' } };
+    companyInfo.updateKnowledge(k);
+
+    const from = '923007770011';
+    await completeApplication({
+      officeCity: 'Lahore',
+      from,
+      name: 'Cooldown Hours Test',
+      email: 'cooldownhours@example.com',
+      citySelection: '2', // Lahore
+      mediaType: 'document',
+    });
+    // Re-trigger "Applying For Job" within the cooldown window: the generic
+    // "already have an application" nudge fires first and re-asks for city
+    // (see enterApplyFlow's bottom branch) - re-answering the SAME city is
+    // what actually surfaces the specific interview-cooldown reminder.
+    await handleIncomingMessage({ officeCity: 'Lahore', from, text: 'menu', media: null });
+    await handleIncomingMessage({ officeCity: 'Lahore', from, text: '1', media: null });
+    await handleIncomingMessage({ officeCity: 'Lahore', from, text: '2', media: null }); // Lahore again
+
+    const reply = lastReply();
+    assert.match(reply, /already have a Walk-in Interview/);
+    assert.match(reply, /9:00 AM to 6:00 PM, Monday to Saturday/, 'must quote the current hours, not the hardcoded default');
+    assert.doesNotMatch(reply, /3pm to 12am/);
+  } finally {
+    companyInfo.updateKnowledge(original);
+  }
+});
+
+// --- New: Admin Settings -> Message Templates lets an admin customize the
+// Walk-in Interview invite's wording via {{placeholders}} (see routes/admin.js
+// GET/PUT /message-templates/interview-invite, conversation/messages.js
+// interviewInvite) - must actually flow through to the real sent message,
+// substituting every placeholder correctly, and fall back to the built-in
+// default once un-set again.
+
+test('a custom interview invite template (set via Message Templates) is used verbatim with placeholders substituted, and reverting restores the default wording', async () => {
+  const customTemplate = 'Hello {{name}}! CUSTOM TEMPLATE - your interview is on {{date}}, shift {{shiftHours}}, at {{address}}. Call {{callNumber}} or see {{website}}.{{locationLine}}';
+  setConfig('interview_invite_template', customTemplate);
+  try {
+    await completeApplication({
+      officeCity: 'Faisalabad',
+      from: '923008880001',
+      name: 'Template Test Candidate',
+      email: 'templatetest@example.com',
+      citySelection: '1',
+      mediaType: 'document',
+    });
+    const reply = lastReply();
+    assert.match(reply, /CUSTOM TEMPLATE/, 'must use the custom template, not the default wording');
+    assert.match(reply, /Hello Template Test Candidate!/, '{{name}} must be substituted');
+    assert.doesNotMatch(reply, /\{\{\w+\}\}/, 'no raw {{placeholder}} should ever leak into a sent message');
+    assert.doesNotMatch(reply, /Dear Template Test Candidate!\s*\n\s*\n\s*Thank you for showing interest/, 'the hardcoded default wording must NOT appear once a custom template is set');
+  } finally {
+    db.prepare("DELETE FROM config WHERE key = 'interview_invite_template'").run();
+  }
+
+  // Reverted: the SAME flow now must use the original built-in default again.
+  await completeApplication({
+    officeCity: 'Faisalabad',
+    from: '923008880002',
+    name: 'Template Revert Candidate',
+    email: 'templaterevert@example.com',
+    citySelection: '1',
+    mediaType: 'document',
+  });
+  const revertedReply = lastReply();
+  assert.match(revertedReply, /Dear Template Revert Candidate!/);
+  assert.match(revertedReply, /Thank you for showing interest! You're invited for a Walk-in Interview/);
+  assert.doesNotMatch(revertedReply, /CUSTOM TEMPLATE/);
+});
+
+// --- New: an office can have a SECOND real WhatsApp number (e.g. Islamabad's
+// new "usaf" number) - every reply (bot AND a simulated HR manual reply) must
+// go back out via that SAME secondary number, never the office's primary
+// one, or the candidate would see the reply arrive from an unrelated contact.
+
+test('a message arriving via a secondary WhatsApp number routes to its office, and every reply goes out via that SAME secondary number', async () => {
+  whatsapp.addSecondaryNumber('Islamabad', {
+    phoneNumberId: 'pnid-islamabad-secondary',
+    accessToken: 'token-islamabad-secondary',
+    label: 'usaf',
+  });
+  try {
+    // webhook.js resolves the inbound office via getOfficeByPhoneNumberId -
+    // confirm a secondary number's id resolves to the real Islamabad office,
+    // carrying the secondary credentials alongside it.
+    const resolved = whatsapp.getOfficeByPhoneNumberId('pnid-islamabad-secondary');
+    assert.equal(resolved.city, 'Islamabad');
+    assert.equal(resolved._inboundPhoneNumberId, 'pnid-islamabad-secondary');
+    assert.equal(resolved._inboundAccessToken, 'token-islamabad-secondary');
+
+    const from = '923009990001';
+    await handleIncomingMessage({
+      officeCity: resolved.city,
+      from,
+      text: 'Hi',
+      media: null,
+      inboundPhoneNumberId: resolved._inboundPhoneNumberId,
+    });
+    assert.match(lastReply(), /Welcome to Aims Technologies/);
+    assert.equal(outbox[outbox.length - 1].office, 'Islamabad');
+    assert.deepEqual(outbox[outbox.length - 1].override, {
+      phoneNumberId: 'pnid-islamabad-secondary',
+      accessToken: 'token-islamabad-secondary',
+    });
+
+    // A second inbound message on the same thread must still resolve to the
+    // same secondary override - not just the first message after webhook routing.
+    await handleIncomingMessage({
+      officeCity: resolved.city,
+      from,
+      text: 'menu',
+      media: null,
+      inboundPhoneNumberId: resolved._inboundPhoneNumberId,
+    });
+    assert.deepEqual(outbox[outbox.length - 1].override, {
+      phoneNumberId: 'pnid-islamabad-secondary',
+      accessToken: 'token-islamabad-secondary',
+    });
+
+    // Simulated HR manual reply (the Conversations inbox "human takeover"
+    // path, conversationsAdmin.js's sendHumanReply) must ALSO go out via the
+    // secondary number, resolved from conversations.inbound_phone_number_id -
+    // not Islamabad's primary pnid-Islamabad/token-Islamabad.
+    const conversationsAdmin = require('../src/services/conversationsAdmin');
+    const contactId = `+92${from.slice(2)}`; // flowEngine's normalizePakistaniPhone output, used as conversations.contact_id
+    db.prepare('UPDATE conversations SET human_takeover = 1 WHERE contact_id = ?').run(contactId);
+    await conversationsAdmin.sendHumanReply(contactId, 'Islamabad', 'HR here, following up!');
+    assert.deepEqual(outbox[outbox.length - 1].override, {
+      phoneNumberId: 'pnid-islamabad-secondary',
+      accessToken: 'token-islamabad-secondary',
+    });
+
+    // A plain inbound message on Islamabad's PRIMARY number must be unaffected
+    // (no override at all) - the secondary number is additive, not a replacement.
+    await handleIncomingMessage({ officeCity: 'Islamabad', from: '923009990002', text: 'Hi', media: null });
+    assert.equal(outbox[outbox.length - 1].override, undefined);
+  } finally {
+    whatsapp.removeSecondaryNumber('pnid-islamabad-secondary');
+  }
 });

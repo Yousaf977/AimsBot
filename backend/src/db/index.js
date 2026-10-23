@@ -257,6 +257,19 @@ if (!columnExists('leads', 'interview_outcome')) {
   db.exec('ALTER TABLE leads ADD COLUMN interview_outcome TEXT;');
 }
 
+// A free-text HR remark per candidate (see the new "Interview Outcomes"
+// tab, services/leads.js setHrRemark) - deliberately a SEPARATE column from
+// `notes` above, never `notes` itself: `notes` is written by the bot's own
+// conversation flow (conversation/flowEngine.js) on every re-upsert of a
+// lead, which would silently overwrite anything HR typed there the next
+// time that candidate messaged in. This column is only ever touched by the
+// one PATCH route HR's remark dropdown/custom text box calls, so it's safe
+// from being clobbered by unrelated bot activity. Not synced to the Google
+// Sheet (unlike interview_outcome) - purely a dashboard-side note for now.
+if (!columnExists('leads', 'hr_remark')) {
+  db.exec('ALTER TABLE leads ADD COLUMN hr_remark TEXT;');
+}
+
 // Human takeover (Conversations inbox): when set, the bot stops auto-replying
 // to this specific contact entirely - a human agent is expected to reply
 // manually from the dashboard instead. Defaults to 0 (bot handles everything)
@@ -420,6 +433,45 @@ if (!columnExists('conversations', 'unread')) {
 // above idx_message_logs_phone_id.
 db.exec('CREATE INDEX IF NOT EXISTS idx_conversations_unread_channel ON conversations(unread, channel);');
 
+// --- Secondary WhatsApp numbers (an office can have MORE than one number) --
+// An office normally has exactly one number (offices.phone_number_id/
+// access_token). This lets a SECOND (or third...) real WhatsApp number also
+// route to that same office's leads/conversations/Sheet - e.g. a second
+// line added later, without disturbing the original number or creating a
+// fake extra "office". Keyed by its own phone_number_id since that's what
+// Meta's webhook identifies it by (see routes/webhook.js
+// handleWhatsAppPayload / services/whatsapp.js getOfficeByPhoneNumberId).
+db.exec(`
+CREATE TABLE IF NOT EXISTS office_secondary_numbers (
+  phone_number_id TEXT PRIMARY KEY,
+  office TEXT NOT NULL,
+  access_token TEXT NOT NULL,
+  label TEXT,
+  added_at INTEGER NOT NULL
+)`);
+
+// Its own WhatsApp Business Account ID - needed to run the same one-time
+// "Subscribe App to WABA" step a primary number gets (see offices.waba_id/
+// whatsapp.js subscribeAppToWaba) so Meta actually routes real messages to
+// our webhook instead of its internal test app. Optional: a number already
+// subscribed by hand doesn't need it set here.
+if (!columnExists('office_secondary_numbers', 'waba_id')) {
+  db.exec('ALTER TABLE office_secondary_numbers ADD COLUMN waba_id TEXT;');
+}
+
+// Which number (primary or one of the secondary ones above) a given
+// candidate's conversation actually arrived through - NULL means "the
+// office's primary number" (true for every conversation before this
+// feature existed, and for every office that never gets a second number).
+// Set once a conversation's first message arrives via a secondary number,
+// and from then on EVERY reply in that thread goes out through that same
+// number - replying from a different number than the one a candidate
+// messaged would show up as an unrelated contact on their phone, not a
+// continuation of the same WhatsApp chat.
+if (!columnExists('conversations', 'inbound_phone_number_id')) {
+  db.exec('ALTER TABLE conversations ADD COLUMN inbound_phone_number_id TEXT;');
+}
+
 // --- Tardy Points Policy module -------------------------------------------
 // Deployment model: each office runs its OWN small local "sync agent"
 // script on the same PC as ZKBio Time.Net (a separate, standalone project -
@@ -559,14 +611,17 @@ CREATE TABLE IF NOT EXISTS tardy_management_personnel (
 )`);
 
 // HR-settable "rain day" (or any other day-wide circumstance) override: for
-// one specific office+day, waives tardy points for anyone who actually
-// punched in at or before `grace_until_minutes` (minutes since midnight) -
-// arrivals after that cutoff still get normal points even on a flagged day,
-// per explicit instruction ("till then only tardy is removed after that its
-// added even if its raining"). Same read-time-overlay pattern as
-// tardy_management_personnel/tardy_monthly_flags - the raw
-// tardy_daily_records rows are never touched, so removing an override later
-// restores the original computed points with no data loss.
+// one specific office+day, REPLACES the effective shift-start time for
+// everyone with `grace_until_minutes` (minutes since midnight) - per
+// explicit instruction, that day then works exactly like a fresh day that
+// started at the override time: anyone who punches in at or before it is
+// fully on-time, and anyone after it is scored with the EXACT SAME
+// minutesLate/points formula as any ordinary day, just measured from this
+// new baseline instead of the original schedule (see tardyService.js
+// getMonthlySummary's effectiveScheduledStartMinutes). Same read-time-
+// overlay pattern as tardy_management_personnel/tardy_monthly_flags - the
+// raw tardy_daily_records rows are never touched, so removing an override
+// later restores the original computed points with no data loss.
 db.exec(`
 CREATE TABLE IF NOT EXISTS tardy_day_overrides (
   office TEXT NOT NULL,
@@ -575,6 +630,43 @@ CREATE TABLE IF NOT EXISTS tardy_day_overrides (
   reason TEXT,
   updated_at INTEGER NOT NULL,
   PRIMARY KEY (office, work_date)
+)`);
+
+// Company-wide holiday calendar (per explicit instruction: "only sunday is
+// off and if there is someday which needs to be off that can be added it
+// should imply on all") - deliberately no `office` column at all, unlike
+// tardy_day_overrides above: adding ONE row here takes every office off at
+// once, since a declared holiday (Eid, a national holiday, etc.) isn't a
+// per-office circumstance the way a rain day can be. Used by
+// tardyExcelExport.js when marking a day with no attendance record as
+// "Absent" - Sunday and any date in this table are the only days that
+// don't get that treatment.
+db.exec(`
+CREATE TABLE IF NOT EXISTS tardy_holidays (
+  work_date TEXT PRIMARY KEY,
+  reason TEXT,
+  added_at INTEGER NOT NULL
+)`);
+
+// HR-set classification for one employee's one late-or-absent day - per
+// explicit instruction, a dropdown on every flagged day (late arrival OR
+// no-punch) letting HR record WHY: informed_late, uninformed_late,
+// informed_absent, uninformed_absent, approved_leave, unapproved_leave
+// (see services/tardyPolicy.js DAY_CLASSIFICATIONS for the canonical list -
+// validated there, not re-declared here). Purely descriptive - does NOT
+// change points/minutesLate itself (HR already has tardy_daily_point_overrides
+// for that, see above); this is about recording the REASON alongside
+// whatever the computed points already are. Same read-time-overlay pattern
+// as every other HR-editable table here - the raw tardy_daily_records row
+// is never touched.
+db.exec(`
+CREATE TABLE IF NOT EXISTS tardy_day_classifications (
+  office TEXT NOT NULL,
+  employee_id TEXT NOT NULL,
+  work_date TEXT NOT NULL,
+  classification TEXT NOT NULL,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (office, employee_id, work_date)
 )`);
 
 // HR-editable manual override of an employee's computed tardy POINTS total
@@ -622,6 +714,124 @@ CREATE TABLE IF NOT EXISTS tardy_daily_point_overrides (
   updated_at INTEGER NOT NULL,
   PRIMARY KEY (office, employee_id, work_date)
 )`);
+
+// Admin Staff attendance (per explicit instruction: some office staff never
+// punch ZKBio's biometric device at all, so tardy_daily_records - fed only
+// by the per-office sync agent reading TimeNet.db - never has any rows for
+// them, meaning they get no tardy points at all today). HR manually enters
+// their name/employee ID and daily check-in/check-out for a given office+
+// day here; check_in_minutes then flows into the SAME tardy_daily_records
+// row (via tardyService.addAdminStaffRecord -> upsertDailyRecord) so their
+// points are computed by the exact same tardyCalculator logic as everyone
+// else and appear in the normal monthly summary/export alongside
+// ZKBio-synced employees. check_out_minutes is kept here only for HR's own
+// reference - the points engine has no notion of a checkout time at all
+// (see tardyCalculator.js calculateDayRecord, which only ever compares
+// scheduledStartMinutes against actualPunchMinutes). UNIQUE(office,
+// employee_id, work_date), same re-entry-is-safe reasoning as
+// tardy_daily_records itself - editing an existing day always overwrites
+// that one row rather than creating a duplicate.
+db.exec(`
+CREATE TABLE IF NOT EXISTS tardy_admin_staff_records (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  office TEXT NOT NULL,
+  employee_id TEXT NOT NULL,
+  employee_name TEXT,
+  work_date TEXT NOT NULL,
+  scheduled_start_minutes INTEGER NOT NULL,
+  check_in_minutes INTEGER,
+  check_out_minutes INTEGER,
+  added_at INTEGER NOT NULL,
+  UNIQUE(office, employee_id, work_date)
+)`);
+db.exec('CREATE INDEX IF NOT EXISTS idx_tardy_admin_staff_office ON tardy_admin_staff_records(office, work_date)');
+
+// --- Microsoft Teams attendance sync (services/teamsSync.js) --------------
+// Per explicit instruction: each department's Microsoft Teams group already
+// has someone typing daily who's informed/uninformed late or absent, or on
+// approved/unapproved leave - this reads those messages automatically via
+// Microsoft's own Graph API (app-only, admin-consented once in Azure AD -
+// never a per-person Teams login) instead of HR retyping the same thing into
+// the classification dropdown by hand. Single-row config (no per-office
+// split - one Azure AD app registration covers the whole tenant/company).
+db.exec(`
+CREATE TABLE IF NOT EXISTS teams_sync_config (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  tenant_id TEXT,
+  client_id TEXT,
+  client_secret TEXT,
+  enabled INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER
+)`);
+
+// Which Teams channel belongs to which office - a department's group chat is
+// office-scoped the same way tardy_daily_records is, so messages read from
+// one channel only ever affect that one office's employees. One channel
+// maps to exactly one office; an office can have several channels (several
+// departments, each with its own group).
+db.exec(`
+CREATE TABLE IF NOT EXISTS teams_channel_mappings (
+  channel_id TEXT PRIMARY KEY,
+  team_id TEXT NOT NULL,
+  team_name TEXT,
+  channel_name TEXT,
+  office TEXT NOT NULL,
+  added_at INTEGER NOT NULL
+)`);
+
+// Per-channel read cursor - the Graph timestamp of the newest message this
+// sync has already processed, so every poll only asks for what's genuinely
+// new instead of rescanning (and re-classifying) the channel's whole
+// history each time.
+db.exec(`
+CREATE TABLE IF NOT EXISTS teams_sync_cursors (
+  channel_id TEXT PRIMARY KEY,
+  last_message_at TEXT
+)`);
+
+// One row per sync run - same "Sync Health" pattern as tardy_sync_runs, so
+// HR/IT can see at a glance whether the last poll actually reached Microsoft
+// and how many messages it found, not just silently trust it's working.
+db.exec(`
+CREATE TABLE IF NOT EXISTS teams_sync_runs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  ran_at INTEGER NOT NULL,
+  messages_scanned INTEGER NOT NULL DEFAULT 0,
+  applied_count INTEGER NOT NULL DEFAULT 0,
+  review_count INTEGER NOT NULL DEFAULT 0,
+  errors TEXT
+)`);
+db.exec('CREATE INDEX IF NOT EXISTS idx_teams_sync_runs_ran_at ON teams_sync_runs(ran_at)');
+
+// A message the AI read but could NOT confidently turn into "this exact
+// employee, this exact day, this exact classification" on its own (name
+// didn't clearly match anyone on that office's roster, or no classification
+// was mentioned) - held here for HR to resolve by hand rather than silently
+// guessed wrong or silently dropped. Resolving/dismissing removes it from
+// the queue; nothing here ever auto-applies without either high AI
+// confidence (see teamsSync.js CONFIDENCE_THRESHOLD) or an explicit human
+// decision.
+db.exec(`
+CREATE TABLE IF NOT EXISTS teams_pending_reviews (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  office TEXT NOT NULL,
+  channel_id TEXT NOT NULL,
+  channel_name TEXT,
+  message_id TEXT NOT NULL,
+  message_text TEXT NOT NULL,
+  message_from TEXT,
+  message_at TEXT NOT NULL,
+  ai_name_guess TEXT,
+  ai_employee_id_guess TEXT,
+  ai_date_guess TEXT,
+  ai_classification_guess TEXT,
+  ai_confidence REAL,
+  status TEXT NOT NULL DEFAULT 'pending',
+  created_at INTEGER NOT NULL,
+  resolved_at INTEGER,
+  UNIQUE(channel_id, message_id)
+)`);
+db.exec('CREATE INDEX IF NOT EXISTS idx_teams_pending_status ON teams_pending_reviews(status)');
 
 // CV Database - candidates who scanned the office QR code and filled the
 // public walk-in form (see routes/publicForms.js GET /apply, POST

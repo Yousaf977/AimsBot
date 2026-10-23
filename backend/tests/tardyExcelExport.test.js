@@ -1,4 +1,4 @@
-// Verifies the Excel export actually produces a valid, readable .xlsx file
+﻿// Verifies the Excel export actually produces a valid, readable .xlsx file
 // matching HR's real manual report format (grouped by department, then
 // employee, one row per punch/day) - round-trips the generated buffer back
 // through ExcelJS itself rather than just checking "it didn't throw."
@@ -72,7 +72,7 @@ test('buildTardyReportWorkbook produces a real .xlsx buffer with department/empl
   const aliNoPunchRow = sheet.getRow(8).values;
   assert.equal(aliNoPunchRow[3], '');
   assert.equal(aliNoPunchRow[4], '2026-08-05');
-  assert.equal(aliNoPunchRow[6], 'TIME IN');
+  assert.equal(aliNoPunchRow[6], 'Absent'); // no thumb record = Absent (per requested behaviour), not the old 'TIME IN' placeholder
 
   const aliFooterRow = sheet.getRow(9).values;
   assert.match(aliFooterRow[5], /Total: 3/);

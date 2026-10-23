@@ -1,4 +1,4 @@
-// Scheduled Interviews: the walk-in interview date computed at confirmation
+﻿// Scheduled Interviews: the walk-in interview date computed at confirmation
 // time (conversation/flowEngine.js finalizeApplication) is now persisted on
 // the leads row (previously it was ephemeral message text only), with a
 // done/not-done toggle HR controls that must survive the candidate
@@ -245,7 +245,7 @@ test('setInterviewOutcome updates the local row and re-syncs the outcome into th
   }
 
   const after = db.prepare('SELECT * FROM leads WHERE id = ?').get(lead.id);
-  assert.equal(after.interview_outcome, 'graduated');
+  assert.deepEqual(JSON.parse(after.interview_outcome), ['graduated']);
   assert.equal(after.sheet_row_number, 7);
 
   assert.equal(syncedRows.length, 1);
@@ -274,7 +274,7 @@ test('setInterviewOutcome toggling to a different outcome replaces the old brack
   assert.match(finalNotes, /\[Rejected\]/);
   assert.doesNotMatch(finalNotes, /\[Graduated\]/);
 
-  assert.equal(db.prepare('SELECT interview_outcome FROM leads WHERE id = ?').get(lead.id).interview_outcome, 'rejected');
+  assert.deepEqual(JSON.parse(db.prepare('SELECT interview_outcome FROM leads WHERE id = ?').get(lead.id).interview_outcome), ['rejected']);
 });
 
 // --- Full recruitment pipeline stages (Called -> ... -> Graduated/Failed) ---
@@ -286,7 +286,7 @@ test('setInterviewOutcome accepts every pipeline stage value', async () => {
   try {
     for (const stage of leadsService.VALID_OUTCOMES) {
       await leadsService.setInterviewOutcome(lead.id, stage);
-      assert.equal(db.prepare('SELECT interview_outcome FROM leads WHERE id = ?').get(lead.id).interview_outcome, stage);
+      assert.deepEqual(JSON.parse(db.prepare('SELECT interview_outcome FROM leads WHERE id = ?').get(lead.id).interview_outcome), [stage]);
     }
   } finally {
     googleSheets.upsertLeadRow = originalUpsert;
@@ -325,10 +325,10 @@ test('PATCH /leads/:id/interview-outcome accepts a pipeline-stage value from the
     const res = await fetch(`${baseUrl}/api/admin/leads/${lead.id}/interview-outcome`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json', ...authHeader('faisalabad_hr', 'fsd-pass-123') },
-      body: JSON.stringify({ outcome: 'training_acknowledged' }),
+      body: JSON.stringify({ outcomes: ['training_acknowledged'] }),
     });
     assert.equal(res.status, 200);
-    assert.equal(db.prepare('SELECT interview_outcome FROM leads WHERE id = ?').get(lead.id).interview_outcome, 'training_acknowledged');
+    assert.deepEqual(JSON.parse(db.prepare('SELECT interview_outcome FROM leads WHERE id = ?').get(lead.id).interview_outcome), ['training_acknowledged']);
   } finally {
     googleSheets.upsertLeadRow = originalUpsert;
   }
@@ -364,7 +364,7 @@ test('setInterviewOutcome does not throw if the Sheets sync fails - the local up
   } finally {
     googleSheets.upsertLeadRow = originalUpsert;
   }
-  assert.equal(db.prepare('SELECT interview_outcome FROM leads WHERE id = ?').get(lead.id).interview_outcome, 'graduated');
+  assert.deepEqual(JSON.parse(db.prepare('SELECT interview_outcome FROM leads WHERE id = ?').get(lead.id).interview_outcome), ['graduated']);
 });
 
 test('PATCH /leads/:id/interview-outcome lets HR set their own office candidate\'s outcome', async () => {
@@ -375,10 +375,10 @@ test('PATCH /leads/:id/interview-outcome lets HR set their own office candidate\
     const res = await fetch(`${baseUrl}/api/admin/leads/${lead.id}/interview-outcome`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json', ...authHeader('faisalabad_hr', 'fsd-pass-123') },
-      body: JSON.stringify({ outcome: 'rejected' }),
+      body: JSON.stringify({ outcomes: ['rejected'] }),
     });
     assert.equal(res.status, 200);
-    assert.equal(db.prepare('SELECT interview_outcome FROM leads WHERE id = ?').get(lead.id).interview_outcome, 'rejected');
+    assert.deepEqual(JSON.parse(db.prepare('SELECT interview_outcome FROM leads WHERE id = ?').get(lead.id).interview_outcome), ['rejected']);
   } finally {
     googleSheets.upsertLeadRow = originalUpsert;
   }
@@ -399,7 +399,7 @@ test('PATCH /leads/:id/interview-outcome rejects a bogus outcome value with 400,
   const res = await fetch(`${baseUrl}/api/admin/leads/${lead.id}/interview-outcome`, {
     method: 'PATCH',
     headers: { 'Content-Type': 'application/json', ...authHeader('admin', 'admin-pw-for-interview-test') },
-    body: JSON.stringify({ outcome: 'maybe' }),
+    body: JSON.stringify({ outcomes: ['maybe'] }),
   });
   assert.equal(res.status, 400);
 });

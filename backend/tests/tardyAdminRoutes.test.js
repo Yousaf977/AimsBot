@@ -1,4 +1,4 @@
-// HTTP-level coverage for the Tardy Points Policy's HR-facing routes -
+﻿// HTTP-level coverage for the Tardy Points Policy's HR-facing routes -
 // GET /tardy/summary, GET /tardy/export, PATCH /tardy/flag, and the office
 // sync-key visibility/regeneration - all reusing the SAME office-scoping
 // machinery (requireSection/resolveOfficeScopeFor) every other feature in
@@ -147,7 +147,7 @@ test('GET /tardy/summary?month=X&month=Y combines both months into one row per e
   const row = res.body.summary.find((s) => s.employeeId === 'E900MM');
   assert.ok(row, 'one combined row, not split by month');
   assert.equal(row.totalPoints, 3, '1 + 2 points combined across both months');
-  assert.equal(row.days.length, 2);
+  assert.equal(row.days.filter((d) => !d.synthesizedAbsent).length, 2, 'two real punch days, auto-Absent working days excluded from this count');
 });
 
 test('GET /tardy/summary rejects a bad month if it appears ANYWHERE in a multi-month request', async () => {

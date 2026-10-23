@@ -68,6 +68,7 @@ const INTERACTIVE_ID_TO_TEXT = {
   menu_locations: '2',
   menu_timings: '3',
   menu_salary: '4',
+  menu_hr: '5',
   city_faisalabad: 'Faisalabad',
   city_lahore: 'Lahore',
   city_islamabad: 'Islamabad',
@@ -176,7 +177,19 @@ function handleWhatsAppPayload(body) {
         const text = truncateText(message.type === 'text' ? message.text?.body : resolveInteractiveText(message));
         const media = extractWhatsAppMedia(message);
 
-        handleIncomingMessage({ channel: 'whatsapp', officeCity: office.city, from, text, media }).catch((err) => {
+        // `office._inboundPhoneNumberId` is only set when this specific
+        // message arrived via a SECONDARY number (see services/whatsapp.js
+        // getOfficeByPhoneNumberId, db/index.js office_secondary_numbers) -
+        // undefined for every normal primary-number message, exactly as
+        // before this feature existed.
+        handleIncomingMessage({
+          channel: 'whatsapp',
+          officeCity: office.city,
+          from,
+          text,
+          media,
+          inboundPhoneNumberId: office._inboundPhoneNumberId || null,
+        }).catch((err) => {
           console.error(`[webhook] Failed to handle WhatsApp message from ${from} (${office.city}):`, err);
         });
       }

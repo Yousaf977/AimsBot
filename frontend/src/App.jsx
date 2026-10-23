@@ -4,11 +4,16 @@ import Login from './components/Login.jsx';
 import Icon from './components/Icon.jsx';
 import DashboardOverview from './components/DashboardOverview.jsx';
 import OfficeCard from './components/OfficeCard.jsx';
+import WhatsAppNumbersManager from './components/WhatsAppNumbersManager.jsx';
 import WebhookSettings from './components/WebhookSettings.jsx';
 import GoogleIntegration from './components/GoogleIntegration.jsx';
 import CompanyInfoEditor from './components/CompanyInfoEditor.jsx';
+import MessageTemplates from './components/MessageTemplates.jsx';
 import LeadsViewer from './components/LeadsViewer.jsx';
+import OutcomeTracker from './components/OutcomeTracker.jsx';
 import TardyReport from './components/TardyReport.jsx';
+import TardySyncSettings from './components/TardySyncSettings.jsx';
+import TeamsSyncSettings from './components/TeamsSyncSettings.jsx';
 import CvDatabase from './components/CvDatabase.jsx';
 import ReferralsViewer from './components/ReferralsViewer.jsx';
 import InterviewEvaluationForm from './components/InterviewEvaluationForm.jsx';
@@ -39,6 +44,7 @@ const OFFICE_NAV_ITEMS = [
   { key: 'calllogs', label: 'Call Log', icon: 'phone' },
   { key: 'interviews', label: 'Scheduled Interviews', icon: 'pin' },
   { key: 'leads', label: 'Leads', icon: 'users' },
+  { key: 'outcomeTracker', label: 'Interview Outcomes', icon: 'checklist' },
   { key: 'tardy', label: 'Tardy Points', icon: 'clock' },
   { key: 'cvdatabase', label: 'CV Database', icon: 'paperclip' },
   { key: 'referrals', label: 'Referrals', icon: 'link' },
@@ -51,13 +57,17 @@ const ADMIN_NAV_ITEMS = [
   { key: 'socialchats', label: 'Social Media Chats', icon: 'share' },
   { key: 'calllogs', label: 'Call Log', icon: 'phone' },
   { key: 'interviews', label: 'Scheduled Interviews', icon: 'pin' },
+  { key: 'outcomeTracker', label: 'Interview Outcomes', icon: 'checklist' },
   { key: 'meta', label: 'WhatsApp Numbers', icon: 'chat' },
   { key: 'social', label: 'Facebook & Instagram', icon: 'share' },
   { key: 'webhook', label: 'Webhook Settings', icon: 'link' },
   { key: 'google', label: 'Google Integration', icon: 'cloud' },
   { key: 'company', label: 'Company Info', icon: 'building' },
+  { key: 'templates', label: 'Message Templates', icon: 'chat' },
   { key: 'learning', label: 'Learning Center', icon: 'brain' },
   { key: 'hr', label: 'Assign Roles', icon: 'users' },
+  { key: 'tardySync', label: 'Tardy Sync Agents', icon: 'clock' },
+  { key: 'teamsSync', label: 'Teams Attendance Sync', icon: 'chat' },
   { key: 'leads', label: 'Leads', icon: 'users' },
   { key: 'tardy', label: 'Tardy Points', icon: 'clock' },
   { key: 'cvdatabase', label: 'CV Database', icon: 'paperclip' },
@@ -65,12 +75,18 @@ const ADMIN_NAV_ITEMS = [
   { key: 'evaluation', label: 'Interview Evaluation', icon: 'checklist' },
 ];
 
-// These 7 sections render as a single collapsible "Admin Settings" dropdown
-// in the sidebar instead of 7 separate flat top-level items - purely a
+// These 8 sections render as a single collapsible "Admin Settings" dropdown
+// in the sidebar instead of 8 separate flat top-level items - purely a
 // rendering grouping (see the sidebarItems derivation in App() below), it
 // does not change what ADMIN_NAV_ITEMS/GRANTABLE_SECTIONS/canAccess mean at
 // all, so permission logic elsewhere in this file is untouched.
-const ADMIN_SETTINGS_KEYS = ['meta', 'social', 'webhook', 'google', 'company', 'learning', 'hr'];
+//
+// tardySync ("Sync Agent Status"/"Sync Now") lives here rather than on the
+// Tardy Points tab itself per explicit instruction, so HR can't reach the
+// sync-agent controls just by opening Tardy Points to view their own
+// office's points - it now needs to be explicitly granted via Assign Roles
+// like every other Admin Settings section, same as the rest of this list.
+const ADMIN_SETTINGS_KEYS = ['meta', 'social', 'webhook', 'google', 'company', 'templates', 'learning', 'hr', 'tardySync', 'teamsSync'];
 
 // The exact set of sections a restricted_admin account can be granted -
 // derived straight from ADMIN_NAV_ITEMS so RolesManager.jsx's checkboxes can
@@ -93,13 +109,17 @@ const TITLES = {
   webhook: { title: 'Webhook Settings' },
   google: { title: 'Google Integration' },
   company: { title: 'Company Info' },
+  templates: { title: 'Message Templates' },
   learning: { title: 'Learning Center' },
   hr: { title: 'Assign Roles' },
+  tardySync: { title: 'Tardy Sync Agents' },
+  teamsSync: { title: 'Teams Attendance Sync' },
   conversations: { title: 'Conversations' },
   socialchats: { title: 'Social Media Chats' },
   calllogs: { title: 'Call Log' },
   interviews: { title: 'Scheduled Interviews' },
   leads: { title: 'Leads' },
+  outcomeTracker: { title: 'Interview Outcomes' },
   tardy: { title: 'Tardy Points' },
   cvdatabase: { title: 'CV Database' },
   referrals: { title: 'Referrals' },
@@ -357,6 +377,7 @@ function BackendStatusBanner() {
 export default function App() {
   const [session, setSession] = useState(() => (getCredentials() ? getSession() : null));
   const [tab, setTab] = useState('dashboard');
+  const [metaSubTab, setMetaSubTab] = useState('offices');
   const [offices, setOffices] = useState([]);
   const [unreadCounts, setUnreadCounts] = useState({ conversations: 0, socialChats: 0 });
   const [notifPermission, setNotifPermission] = useState(() => notificationSupportStatus());
@@ -556,7 +577,7 @@ export default function App() {
 
       <div className="main-column">
         {isAdmin && <BackendStatusBanner />}
-        <div className={`content ${activeTab === 'conversations' || activeTab === 'socialchats' || activeTab === 'cvdatabase' || activeTab === 'leads' || activeTab === 'evaluation' || activeTab === 'calllogs' || activeTab === 'google' || activeTab === 'learning' || activeTab === 'hr' || activeTab === 'tardy' || activeTab === 'referrals' ? 'content-wide' : ''}`}>
+        <div className={`content ${activeTab === 'conversations' || activeTab === 'socialchats' || activeTab === 'cvdatabase' || activeTab === 'leads' || activeTab === 'outcomeTracker' || activeTab === 'evaluation' || activeTab === 'calllogs' || activeTab === 'google' || activeTab === 'learning' || activeTab === 'hr' || activeTab === 'tardy' || activeTab === 'referrals' ? 'content-wide' : ''}`}>
           <div className="content-header">
             <div>
               <h1>{meta.title}</h1>
@@ -570,24 +591,53 @@ export default function App() {
           {activeTab === 'dashboard' && <DashboardOverview session={session} onNavigate={setTab} />}
 
           {activeTab === 'meta' && canAccess('meta') && (
-            <div className="grid-cards">
-              {(isRestrictedAdmin ? offices.filter((o) => session.offices?.includes(o.city)) : offices).map((office) => (
-                <OfficeCard key={office.city} office={office} onChanged={loadOffices} />
-              ))}
-            </div>
+            <>
+              <div className="button-row" style={{ marginTop: 0 }}>
+                <button
+                  className={metaSubTab === 'offices' ? '' : 'secondary'}
+                  onClick={() => setMetaSubTab('offices')}
+                >
+                  Offices
+                </button>
+                {!isRestrictedAdmin && (
+                  <button
+                    className={metaSubTab === 'addNumber' ? '' : 'secondary'}
+                    onClick={() => setMetaSubTab('addNumber')}
+                  >
+                    + Add New Number
+                  </button>
+                )}
+              </div>
+
+              {metaSubTab === 'offices' && (
+                <div className="grid-cards">
+                  {(isRestrictedAdmin ? offices.filter((o) => session.offices?.includes(o.city)) : offices).map((office) => (
+                    <OfficeCard key={office.city} office={office} onChanged={loadOffices} />
+                  ))}
+                </div>
+              )}
+
+              {metaSubTab === 'addNumber' && !isRestrictedAdmin && (
+                <WhatsAppNumbersManager offices={offices} onChanged={loadOffices} />
+              )}
+            </>
           )}
 
           {activeTab === 'social' && canAccess('social') && <SocialIntegrations />}
           {activeTab === 'webhook' && canAccess('webhook') && <WebhookSettings />}
           {activeTab === 'google' && canAccess('google') && <GoogleIntegration />}
           {activeTab === 'company' && canAccess('company') && <CompanyInfoEditor />}
+          {activeTab === 'templates' && canAccess('templates') && <MessageTemplates />}
           {activeTab === 'learning' && canAccess('learning') && <LearningCenter />}
           {activeTab === 'hr' && (isAdmin || (isRestrictedAdmin && session.canManageHr)) && <RolesManager session={session} />}
+          {activeTab === 'tardySync' && canAccess('tardySync') && <TardySyncSettings session={session} />}
+          {activeTab === 'teamsSync' && canAccess('teamsSync') && <TeamsSyncSettings session={session} />}
           {activeTab === 'conversations' && <ConversationsInbox session={session} openRequest={notificationOpen} onThreadOpened={refreshUnreadCounts} />}
           {activeTab === 'socialchats' && <SocialMediaChats session={session} openRequest={notificationOpen} onThreadOpened={refreshUnreadCounts} />}
           {activeTab === 'calllogs' && <CallLog session={session} />}
           {activeTab === 'interviews' && <InterviewScheduler session={session} />}
           {activeTab === 'leads' && <LeadsViewer session={session} />}
+          {activeTab === 'outcomeTracker' && <OutcomeTracker session={session} />}
           {activeTab === 'tardy' && <TardyReport session={session} />}
           {activeTab === 'cvdatabase' && <CvDatabase session={session} />}
           {activeTab === 'referrals' && <ReferralsViewer session={session} />}

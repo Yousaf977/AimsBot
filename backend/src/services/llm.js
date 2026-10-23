@@ -1,5 +1,5 @@
-const Groq = require('groq-sdk');
-const { toKnowledgeText } = require('../knowledge/companyKnowledge');
+﻿const Groq = require('groq-sdk');
+const { toKnowledgeText, officeRoleRows } = require('../knowledge/companyKnowledge');
 const learning = require('./learning');
 
 let client = null;
@@ -9,7 +9,38 @@ function getClient() {
   return client;
 }
 
-const MODEL = process.env.GROQ_MODEL || 'llama-3.3-70b-versatile';
+const MODEL = process.env.GROQ_MODEL || 'openai/gpt-oss-120b';
+
+// Models tried, in order, when the configured one is retired/unavailable on
+// Groq (Groq returns 404 model_not_found and has already discontinued
+// llama-3.3-70b-versatile). Without this, a stale GROQ_MODEL in .env silently
+// disables every AI answer and the bot falls back to keyword matching only -
+// candidates' real questions then go unanswered (see conversation/flowEngine.js).
+const FALLBACK_MODELS = ['openai/gpt-oss-120b', 'llama-3.1-8b-instant'];
+let warnedAboutFallback = false;
+
+// Every Groq chat call in this file goes through here - identical to calling
+// groq.chat.completions.create directly, except a model_not_found error
+// transparently retries with the next fallback model instead of failing.
+async function createChat(params) {
+  const groq = getClient();
+  const candidates = [MODEL, ...FALLBACK_MODELS.filter((m) => m !== MODEL)];
+  let lastErr = null;
+  for (const model of candidates) {
+    try {
+      const completion = await groq.chat.completions.create({ ...params, model });
+      if (model !== MODEL && !warnedAboutFallback) {
+        warnedAboutFallback = true;
+        console.warn(`[llm] GROQ_MODEL "${MODEL}" is unavailable - using "${model}" instead. Set GROQ_MODEL in .env to a current model to silence this.`);
+      }
+      return completion;
+    } catch (err) {
+      lastErr = err;
+      if (!/model_not_found|does not exist|decommissioned/i.test(String(err.message))) throw err;
+    }
+  }
+  throw lastErr;
+}
 
 // Admin-taught Q&A pairs (Learning Center) rendered as extra facts, so a
 // close paraphrase of a question an admin already answered still gets
@@ -211,19 +242,21 @@ const KEYWORD_ANSWERS = [
     // instead of quoting a single (possibly wrong) figure.
     keywords: ['salary', 'pay', 'paisa', 'paisay', 'income', 'stipend', 'wage'],
     answer: (k) => {
-      const salaries = new Set(k.openRoles.map((r) => r.salary || k.basicSalary));
+      const rows = officeRoleRows(k);
+      const salaries = new Set(rows.map((r) => r.salary));
       if (salaries.size <= 1) {
         return `The basic salary for our ${k.openRoles.map((r) => r.title).join('/')} role is PKR ${k.basicSalary}. ${k.basicSalaryNote}`;
       }
-      return `Basic salary by role: ${k.openRoles.map((r) => `${r.title} - PKR ${r.salary || k.basicSalary}`).join(', ')}.`;
+      return `Basic salary by office and role: ${rows.map((r) => `${r.city} ${r.title} - PKR ${r.salary}`).join(', ')}.`;
     },
   },
   {
     keywords: ['timing', 'timings', 'working hours', 'shift timing', 'kab tak', 'shift'],
     answer: (k) => {
-      const hours = new Set(k.openRoles.map((r) => r.workingHours || k.workingHours));
+      const rows = officeRoleRows(k);
+      const hours = new Set(rows.map((r) => r.workingHours));
       if (hours.size <= 1) return `Our working hours are ${k.workingHours}.`;
-      return `Working hours by role: ${k.openRoles.map((r) => `${r.title} - ${r.workingHours || k.workingHours}`).join(', ')}.`;
+      return `Working hours by office and role: ${rows.map((r) => `${r.city} ${r.title} - ${r.workingHours}`).join(', ')}.`;
     },
   },
   {
@@ -291,10 +324,9 @@ async function answerFromKnowledgeBase(question, knowledge, { allowSmallTalk = t
 
   if (groq) {
     try {
-      const completion = await groq.chat.completions.create({
-        model: MODEL,
+      const completion = await createChat({
         temperature: 0,
-        max_tokens: 120,
+        max_tokens: 900, // reasoning models spend tokens thinking first - 120 left no room for the actual answer
         messages: [
           { role: 'system', content: buildSystemPrompt(knowledge, allowSmallTalk) },
           { role: 'user', content: question },
@@ -302,6 +334,7 @@ async function answerFromKnowledgeBase(question, knowledge, { allowSmallTalk = t
       });
 
       const text = completion.choices?.[0]?.message?.content?.trim();
+      if (process.env.LLM_DEBUG) console.log('[llm-debug] finish=', completion.choices?.[0]?.finish_reason, 'text=', JSON.stringify(text));
       if (text && text !== 'NOT_RELEVANT') return text;
     } catch (err) {
       console.error('[llm] answerFromKnowledgeBase failed, falling back to keyword match:', err.message);
@@ -319,10 +352,9 @@ async function classifyTone(text) {
   if (!groq) return { abusive: false };
 
   try {
-    const completion = await groq.chat.completions.create({
-      model: MODEL,
+    const completion = await createChat({
       temperature: 0,
-      max_tokens: 5,
+      max_tokens: 300, // reasoning models need headroom before the one-word label
       messages: [
         {
           role: 'system',
@@ -340,4 +372,61 @@ async function classifyTone(text) {
   }
 }
 
-module.exports = { answerFromKnowledgeBase, classifyTone };
+// Turns one Microsoft Teams department-group message (e.g. "Ali Khan
+// uninformed late, Sara approved leave today, Bilal absent - didn't call")
+// into structured attendance entries - used by services/teamsSync.js so HR
+// never has to retype into the tardy classification dropdown what a
+// department already typed into Teams. `roster` is THIS message's own
+// office's known employees only (see teamsSync.js buildRoster) - the model
+// is instructed to only ever match a name against this list, never invent
+// an employeeId, so a stray "employeeId" in its output is always traceable
+// to a real person in that specific office. `messageDateIso` ('YYYY-MM-DD')
+// is what "today"/no-date-mentioned resolves to, taken from the Teams
+// message's own timestamp (Karachi wall-clock date), never the server's
+// current date - so a sync that runs hours later still attributes an entry
+// to the day it was actually reported for.
+// Returns [] (never throws) on any failure/no API key - the caller treats
+// that as "nothing could be auto-parsed from this message" and queues it
+// for manual review instead, same as a low-confidence result would be.
+async function parseAttendanceMessage(text, roster, messageDateIso) {
+  const groq = getClient();
+  if (!groq || !text || !text.trim()) return [];
+
+  const rosterList = roster.map((r) => `${r.employeeId} :: ${r.name}`).join('\n') || '(no known employees for this office yet)';
+
+  const systemPrompt = `You read one message from a company department's Microsoft Teams group chat, where someone reports which staff were late or absent that day. Extract every person mentioned into a strict JSON object of the shape {"entries": [...]}.
+
+Each entry must be: {"name": string (name as written in the message), "employeeId": string or null, "classification": one of "informed_late","uninformed_late","informed_absent","uninformed_absent","approved_leave","unapproved_leave", or null, "date": "YYYY-MM-DD", "confidence": number from 0 to 1}.
+
+Rules:
+- "employeeId" MUST be copied exactly from this roster (match the name against it) - if no roster entry clearly matches, use null. NEVER invent an id.
+- Only this office's roster is valid:
+${rosterList}
+- "classification": informed = they told someone in advance / called in; uninformed = no notice given; absent = did not come to the office at all that day; late = came in late; leave = a planned day off (approved = manager already approved it, unapproved = not yet approved). If the message doesn't make informed/uninformed or approved/unapproved clear, pick your best reading, but lower "confidence" accordingly.
+- "date": if the message names a specific date, use it; otherwise use today = ${messageDateIso}.
+- "confidence": 1.0 only when the name unambiguously matches exactly one roster entry AND the classification is explicit in the text. Lower it for any ambiguity (multiple similar names, unclear reason, nickname-only match, etc).
+- If the message mentions no staff attendance at all (small talk, an unrelated work message), return {"entries": []}.
+- Output ONLY the JSON object, nothing else.`;
+
+  try {
+    const completion = await createChat({
+      temperature: 0,
+      max_tokens: 800,
+      response_format: { type: 'json_object' },
+      messages: [
+        { role: 'system', content: systemPrompt },
+        { role: 'user', content: text },
+      ],
+    });
+    const raw = completion.choices?.[0]?.message?.content;
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed.entries)) return [];
+    return parsed.entries.filter((e) => e && typeof e.name === 'string');
+  } catch (err) {
+    console.error('[llm] parseAttendanceMessage failed:', err.message);
+    return [];
+  }
+}
+
+module.exports = { answerFromKnowledgeBase, classifyTone, parseAttendanceMessage };

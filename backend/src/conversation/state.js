@@ -27,6 +27,10 @@ function loadOrCreate(contactId, channel, office) {
       `INSERT INTO conversations (contact_id, channel, office, stage, data, application_completed, created_at, last_active_at)
        VALUES (?, ?, ?, ?, '{}', 0, ?, ?)`
     ).run(contactId, channel, office, STAGES.MAIN_MENU, now, now);
+    // inbound_phone_number_id is set separately by flowEngine.js right after
+    // this, via save() - never set here, so it's correctly NULL (meaning
+    // "this office's primary number") until the very first real WhatsApp
+    // message actually says otherwise.
     row = db.prepare('SELECT * FROM conversations WHERE contact_id = ?').get(contactId);
     return { conversation: parseRow(row), wasReset: false, isNew: true };
   }
@@ -58,7 +62,7 @@ function save(conversation) {
   db.prepare(
     `UPDATE conversations
      SET channel = ?, office = ?, stage = ?, data = ?, application_completed = ?, completed_city = ?,
-         human_takeover = ?, escalation_pending = ?, unread = ?, last_active_at = ?
+         human_takeover = ?, escalation_pending = ?, unread = ?, inbound_phone_number_id = ?, last_active_at = ?
      WHERE contact_id = ?`
   ).run(
     conversation.channel,
@@ -70,6 +74,7 @@ function save(conversation) {
     conversation.human_takeover ? 1 : 0,
     conversation.escalation_pending ? 1 : 0,
     conversation.unread ? 1 : 0,
+    conversation.inbound_phone_number_id || null,
     now,
     conversation.contact_id
   );

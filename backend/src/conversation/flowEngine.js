@@ -12,6 +12,7 @@ const {
 } = require('../utils/dates');
 const llm = require('../services/llm');
 const { getKnowledge } = require('../services/companyInfo');
+const { roleTerms } = require('../knowledge/companyKnowledge');
 const whatsapp = require('../services/whatsapp');
 const metaMessaging = require('../services/metaMessaging');
 const googleDrive = require('../services/googleDrive');
@@ -130,6 +131,19 @@ function normalizedText(text) {
   return (text || '').trim().toLowerCase();
 }
 
+// `inboundPhoneNumberId` is only ever non-null when a candidate's message
+// arrived via a SECONDARY WhatsApp number (see db/index.js
+// office_secondary_numbers, services/whatsapp.js getOfficeByPhoneNumberId) -
+// resolves the exact { phoneNumberId, accessToken } that every reply in
+// that conversation must go back out through, or undefined (meaning "use
+// the office's primary number", the behavior every conversation has always
+// had) for the overwhelming majority of conversations.
+function resolveSendOverride(inboundPhoneNumberId) {
+  if (!inboundPhoneNumberId) return undefined;
+  const secondary = whatsapp.getSecondaryNumber(inboundPhoneNumberId);
+  return secondary ? { phoneNumberId: secondary.phone_number_id, accessToken: secondary.access_token } : undefined;
+}
+
 async function isAbusive(text) {
   if (!text) return false;
   if (containsProfanity(text)) return true;
@@ -226,12 +240,30 @@ async function tryFreeForm(text, knowledge, pendingStage, conversation) {
     // Panel's Learning Center so a human can teach the bot the right answer
     // (see services/learning.js for why this stays human-reviewed rather
     // than fully automatic).
-    if (LOOKS_LIKE_QUESTION_RE.test((text || '').trim()) || text.trim().split(/\s+/).length >= 4) {
+    const looksLikeQuestion = LOOKS_LIKE_QUESTION_RE.test((text || '').trim());
+    if (looksLikeQuestion || text.trim().split(/\s+/).length >= 4) {
       learning.logUnanswered({
         channel: conversation?.channel || 'whatsapp',
         contactId: conversation?.contact_id || null,
         question: text,
       });
+    }
+    // A genuine question the bot can't answer yet must NEVER be treated as the
+    // field's answer (that's what used to happen: it failed field validation,
+    // burned the retry ladder, and the flow then moved on and booked an
+    // interview with the candidate's question still unanswered). Instead: say
+    // so honestly, keep the field pending, and flag the chat so HR sees it.
+    // Only while a field is pending - that's the case where an unanswered
+    // question used to be mistaken for the field's answer. At the main menu a
+    // question the bot can't answer keeps the plain "couldn't understand" reply.
+    if (looksLikeQuestion && conversation && pendingStage !== null) {
+      conversation.escalation_pending = 1;
+      conversation.unread = 1;
+      const nudge = messages.guideBackToField(pendingStage);
+      return {
+        handled: true,
+        reply: `Thank you for your question. I've passed it to our team and someone will reply to you shortly. 🙏\n\n${nudge}`,
+      };
     }
     return { handled: false };
   }
@@ -260,7 +292,9 @@ function alreadyHasRecentInterviewReply(conversation, knowledge, city) {
   if (!withinCooldown) return null;
   const office = knowledge.offices[city];
   const dateStr = formatInterviewDate(new Date(existingLead.interview_date));
-  return messages.alreadyHasRecentInterview(conversation.data.name, office, dateStr, knowledge.website);
+  const roleTitle = conversation.data.jobTitle || knowledge.openRoles[0]?.title;
+  const shiftHours = roleTerms(knowledge, city, { title: roleTitle }).workingHours;
+  return messages.alreadyHasRecentInterview(conversation.data.name, office, dateStr, knowledge.website, shiftHours);
 }
 
 // Figures out the next missing field and enters (or re-enters) the apply
@@ -585,7 +619,7 @@ async function collectApplyField(conversation, knowledge, { text, media }) {
         // Instagram attachments already carry a direct download URL.
         const downloaded =
           conversation.channel === 'whatsapp'
-            ? await whatsapp.downloadMedia(conversation.office, media.id)
+            ? await whatsapp.downloadMedia(conversation.office, media.id, resolveSendOverride(conversation.inbound_phone_number_id))
             : await metaMessaging.downloadAttachment(media.url);
 
         const candidatePhone = resolveCandidatePhone(conversation) || conversation.contact_id;
@@ -691,9 +725,16 @@ async function handleConfirmStage(conversation, knowledge, text) {
     const confirmMsg = await finalizeApplication(conversation, knowledge, data.livingCity, data.cvLink, interviewDateObj);
     const office = knowledge.offices[data.livingCity];
     const dateStr = formatInterviewDate(interviewDateObj);
+    // Always the CURRENT shift hours for this candidate's office + role (see
+    // Company Info -> Offices -> Hiring details) - a real glitch found live:
+    // this invite used to quote a hardcoded "3:00 PM to 12:00 AM" no matter
+    // what was actually saved there, so an admin changing a shift's timings
+    // had no effect on what candidates were actually told.
+    const roleTitle = data.jobTitle || knowledge.openRoles[0]?.title;
+    const shiftHours = roleTerms(knowledge, data.livingCity, { title: roleTitle }).workingHours;
     const followUp = withinCooldown
-      ? messages.alreadyHasRecentInterview(data.name, office, dateStr, knowledge.website)
-      : messages.interviewInvite(data.name, office, dateStr, knowledge.website);
+      ? messages.alreadyHasRecentInterview(data.name, office, dateStr, knowledge.website, shiftHours)
+      : messages.interviewInvite(data.name, office, dateStr, knowledge.website, shiftHours);
     return `${confirmMsg}\n\n${followUp}`;
   }
 
@@ -757,7 +798,9 @@ async function tryHandleReschedule(conversation, knowledge, text) {
   const phone = resolveCandidatePhone(conversation);
   await leadsService.updateInterviewDate(phone, city, resolved.date.getTime());
 
-  return messages.rescheduleConfirmed(conversation.data.name, office, formatInterviewDate(resolved.date), knowledge.website);
+  const roleTitle = conversation.data.jobTitle || knowledge.openRoles[0]?.title;
+  const shiftHours = roleTerms(knowledge, city, { title: roleTitle }).workingHours;
+  return messages.rescheduleConfirmed(conversation.data.name, office, formatInterviewDate(resolved.date), knowledge.website, shiftHours);
 }
 
 async function routeMessage(conversation, knowledge, { text, media }) {
@@ -793,9 +836,9 @@ async function routeMessage(conversation, knowledge, { text, media }) {
   }
 
   // MAIN_MENU or IDLE (post-application free chat) - the one flat menu
-  // covers roles, locations, timings, and salary directly; "Interact with
-  // HR" and the separate General Information sub-menu were both removed per
-  // explicit instruction.
+  // covers roles, locations, timings, salary, and contacting HR directly;
+  // the separate General Information sub-menu was removed per explicit
+  // instruction (its 3 options are merged into this same top-level menu).
   if (key === '1') return enterApplyFlow(conversation, knowledge);
   if (key === '2') {
     conversation.stage = STAGES.GENERAL_INFO_LOCATION;
@@ -803,6 +846,15 @@ async function routeMessage(conversation, knowledge, { text, media }) {
   }
   if (key === '3') return messages.officeTimings(knowledge);
   if (key === '4') return messages.basicSalaryAnswer(knowledge);
+  // "Contact with HR" - per explicit instruction, flags the chat exactly
+  // like an unanswerable mid-application question does (escalation_pending +
+  // unread), so it shows highlighted/unread in the Conversations inbox and
+  // HR knows a real reply is owed - no bot answer is attempted at all.
+  if (key === '5') {
+    conversation.escalation_pending = 1;
+    conversation.unread = 1;
+    return messages.contactHrAck();
+  }
 
   const reschedule = await tryHandleReschedule(conversation, knowledge, text);
   if (reschedule) return reschedule;
@@ -844,10 +896,10 @@ function buildWhatsAppInteractive(conversation, knowledge, reply) {
   // own line; left alone everywhere else (safer than guessing).
   const withoutInstruction = reply.replace(/\n+Reply[^\n]*$/i, '').trimEnd();
 
-  // 4 flat options now (roles/locations/timings/salary) exceeds WhatsApp's
-  // hard 3-button limit for "reply buttons", so this uses an interactive
-  // LIST instead (same shape the old, now-removed General Information
-  // sub-menu used to use) - up to 10 rows supported.
+  // 5 flat options now (roles/locations/timings/salary/contact HR) exceeds
+  // WhatsApp's hard 3-button limit for "reply buttons", so this uses an
+  // interactive LIST instead (same shape the old, now-removed General
+  // Information sub-menu used to use) - up to 10 rows supported.
   if (stage === STAGES.MAIN_MENU && reply.includes('How may I help you today?')) {
     return {
       list: {
@@ -860,6 +912,7 @@ function buildWhatsAppInteractive(conversation, knowledge, reply) {
               { id: 'menu_locations', title: 'Office Locations' },
               { id: 'menu_timings', title: 'Office Timings' },
               { id: 'menu_salary', title: 'Basic Salary' },
+              { id: 'menu_hr', title: 'Contact with HR' },
             ],
           },
         ],
@@ -955,11 +1008,13 @@ function buildWhatsAppInteractive(conversation, knowledge, reply) {
 // preview doesn't need Drive at all, and depending on it meant every chat
 // image/doc broke whenever the shared Drive OAuth token got invalidated by
 // "Sign in with Google" being redone in another environment (local vs VPS).
-async function resolveMediaForInboxLog({ channel, officeCity, media }) {
+async function resolveMediaForInboxLog({ channel, officeCity, media, inboundPhoneNumberId }) {
   if (!media) return null;
   try {
     const downloaded =
-      channel === 'whatsapp' ? await whatsapp.downloadMedia(officeCity, media.id) : await metaMessaging.downloadAttachment(media.url);
+      channel === 'whatsapp'
+        ? await whatsapp.downloadMedia(officeCity, media.id, resolveSendOverride(inboundPhoneNumberId))
+        : await metaMessaging.downloadAttachment(media.url);
 
     const filename = media.filename || `attachment_${Date.now()}`;
     let storeBuffer = downloaded.buffer;
@@ -989,11 +1044,11 @@ async function resolveMediaForInboxLog({ channel, officeCity, media }) {
 // Instagram are single, company-wide accounts, so it's null for those.
 // `from` is the raw sender identifier: a WhatsApp phone number, or a
 // page-scoped PSID/IGSID for the other two.
-async function handleIncomingMessage({ channel = 'whatsapp', officeCity, from, text, media }) {
+async function handleIncomingMessage({ channel = 'whatsapp', officeCity, from, text, media, inboundPhoneNumberId = null }) {
   const contactId = channel === 'whatsapp' ? normalizePakistaniPhone(from) : `${channel}:${from}`;
   const logOffice = officeCity || channel;
 
-  const resolvedMediaLink = await resolveMediaForInboxLog({ channel, officeCity, media });
+  const resolvedMediaLink = await resolveMediaForInboxLog({ channel, officeCity, media, inboundPhoneNumberId });
   logMessage({
     office: logOffice,
     phone: contactId,
@@ -1004,6 +1059,13 @@ async function handleIncomingMessage({ channel = 'whatsapp', officeCity, from, t
   const { conversation, wasReset } = loadOrCreate(contactId, channel, officeCity || null);
   conversation.channel = channel;
   if (officeCity) conversation.office = officeCity;
+  // Which exact WhatsApp number this message arrived on - null for the
+  // office's primary number (every conversation before this existed, and
+  // the overwhelming majority of conversations going forward too). See
+  // services/whatsapp.js getOfficeByPhoneNumberId/db/index.js
+  // office_secondary_numbers - every reply below must go back out through
+  // this same number, not just the office's default one.
+  if (channel === 'whatsapp') conversation.inbound_phone_number_id = inboundPhoneNumberId;
   // A new inbound message always marks the conversation unread - separate
   // from escalation_pending (which only means "asked for HR, not replied to
   // yet") - this is what drives the sidebar's unread count badges (see
@@ -1058,13 +1120,14 @@ async function handleIncomingMessage({ channel = 'whatsapp', officeCity, from, t
   let waMessageId = null;
   if (channel === 'whatsapp') {
     const interactive = buildWhatsAppInteractive(conversation, knowledge, reply);
+    const sendOverride = resolveSendOverride(conversation.inbound_phone_number_id);
     let result;
     if (interactive?.buttons) {
-      result = await whatsapp.sendInteractiveButtons(officeCity, from, interactive.buttons);
+      result = await whatsapp.sendInteractiveButtons(officeCity, from, interactive.buttons, sendOverride);
     } else if (interactive?.list) {
-      result = await whatsapp.sendInteractiveList(officeCity, from, interactive.list);
+      result = await whatsapp.sendInteractiveList(officeCity, from, interactive.list, sendOverride);
     } else {
-      result = await whatsapp.sendText(officeCity, from, reply);
+      result = await whatsapp.sendText(officeCity, from, reply, sendOverride);
     }
     waMessageId = result?.messages?.[0]?.id || null;
   } else {

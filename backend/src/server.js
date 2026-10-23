@@ -143,3 +143,19 @@ server.on('upgrade', (req, socket, head) => callSignaling.handleUpgrade(req, soc
 server.listen(PORT, () => {
   console.log(`AIMS Bot backend listening on http://localhost:${PORT}`);
 });
+
+// Microsoft Teams attendance sync (see services/teamsSync.js) - the whole
+// point per explicit instruction is that nobody has to "log in" or click
+// anything for it to keep working, so this polls in the background on its
+// own, independent of the dashboard being open. No-ops entirely (every
+// tick) until an admin has actually saved Tenant/Client id + secret AND
+// switched it on in Admin Settings -> Teams Attendance Sync - completely
+// inert on every install that never sets this up, same as tardySync's own
+// per-office key being unset just means that office's sync never runs.
+const TEAMS_SYNC_INTERVAL_MS = 10 * 60 * 1000; // 10 minutes
+setInterval(() => {
+  const graphAuth = require('./services/graphAuth');
+  if (!graphAuth.isConfigured() || !graphAuth.getConfig().enabled) return;
+  const teamsSync = require('./services/teamsSync');
+  teamsSync.runSync().catch((err) => console.error('[teamsSync] background sync failed:', err.message));
+}, TEAMS_SYNC_INTERVAL_MS);

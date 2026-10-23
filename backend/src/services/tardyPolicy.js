@@ -59,10 +59,30 @@ const INCENTIVE_INELIGIBLE_AT_POINTS = 7;
 const MANAGEMENT_SHIFT_START_MINUTES = 14 * 60 + 45; // 2:45 PM = 885
 const AGENT_SHIFT_START_MINUTES = 15 * 60; // 3:00 PM = 900
 
+// Per explicit instruction: a dropdown on every late-or-absent day letting
+// HR record the actual circumstance, separate from (and never changing)
+// the computed points/minutesLate itself - that stays exactly what
+// tardyCalculator.js computed either way, this is purely descriptive. Keys
+// are what's stored in tardy_day_classifications.classification; labels are
+// what the dropdown/Excel Remarks column actually show.
+const DAY_CLASSIFICATIONS = [
+  { key: 'informed_late', label: 'Informed Late' },
+  { key: 'uninformed_late', label: 'Uninformed Late' },
+  { key: 'informed_absent', label: 'Informed Absent' },
+  { key: 'uninformed_absent', label: 'Uninformed Absent' },
+  { key: 'approved_leave', label: 'Approved Leave' },
+  { key: 'unapproved_leave', label: 'Unapproved Leave' },
+];
+const DAY_CLASSIFICATION_KEYS = DAY_CLASSIFICATIONS.map((c) => c.key);
+const DAY_CLASSIFICATION_LABELS = Object.fromEntries(DAY_CLASSIFICATIONS.map((c) => [c.key, c.label]));
+
 module.exports = {
   LATE_BRACKETS,
   DEDUCTION_THRESHOLDS,
   INCENTIVE_INELIGIBLE_AT_POINTS,
   MANAGEMENT_SHIFT_START_MINUTES,
   AGENT_SHIFT_START_MINUTES,
+  DAY_CLASSIFICATIONS,
+  DAY_CLASSIFICATION_KEYS,
+  DAY_CLASSIFICATION_LABELS,
 };

@@ -1,0 +1,138 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Connect WhatsApp Business App</title>
+<style>
+  body { font-family: Arial, sans-serif; max-width: 640px; margin: 40px auto; padding: 0 16px; }
+  button { background:#1877f2; color:#fff; border:0; padding:12px 20px; font-size:16px; border-radius:6px; cursor:pointer; }
+  button:disabled { background:#9db7e8; cursor:not-allowed; }
+  select, input { font-size:15px; padding:8px; border:1px solid #ccc; border-radius:6px; width:100%; box-sizing:border-box; }
+  label { display:block; margin:14px 0 4px; font-weight:bold; font-size:13px; }
+  pre { background:#f4f4f4; padding:12px; white-space:pre-wrap; word-break:break-all; }
+  .ok { color:#0a7d2c; } .err { color:#c0392b; } .muted { color:#777; font-size:13px; }
+</style>
+</head>
+<body>
+<h2>Connect WhatsApp Business App to Cloud API</h2>
+<p>1. Pick which office this phone number belongs to. 2. Enter your Admin Panel login (used only to save the
+result to that office - never sent to Meta). 3. Click Connect, choose <b>"Connect your existing WhatsApp
+Business app"</b>, and scan the QR code with WhatsApp Business on your phone.</p>
+
+<label for="city">Office</label>
+<select id="city">
+  <option value="Faisalabad">Faisalabad</option>
+  <option value="Lahore">Lahore</option>
+  <option value="Islamabad">Islamabad</option>
+</select>
+
+<label for="user">Admin username</label>
+<input id="user" type="text" autocomplete="username" placeholder="AimsAdmin">
+<label for="pass">Admin password</label>
+<input id="pass" type="password" autocomplete="current-password">
+
+<p style="margin-top:20px;"><button id="connectBtn" onclick="launch()">Connect WhatsApp</button></p>
+
+<h3>Status</h3>
+<pre id="out">Waiting...</pre>
+
+<script>
+  // ==== EDIT THESE TWO VALUES ====
+  const APP_ID    = '1364549359077739';   // Aims Chatbot
+  const CONFIG_ID = '1095781926493215';   // WhatsApp embedded sign-up (60-day token)
+  // ===============================
+
+  const out = document.getElementById('out');
+  function log(label, val, cls) {
+    const line = document.createElement('div');
+    if (cls) line.className = cls;
+    line.textContent = label + ': ' + val;
+    if (out.textContent === 'Waiting...') out.textContent = '';
+    out.appendChild(line);
+  }
+
+  window.fbAsyncInit = function () {
+    FB.init({ appId: APP_ID, autoLogAppEvents: true, xfbml: true, version: 'v23.0' });
+  };
+
+  let wabaId = null;
+  let phoneNumberId = null;
+
+  // Receives WABA ID + Phone Number ID from the popup
+  window.addEventListener('message', (event) => {
+    if (!event.origin.endsWith('facebook.com')) return;
+    try {
+      const data = JSON.parse(event.data);
+      if (data.type === 'WA_EMBEDDED_SIGNUP') {
+        log('EVENT', data.event);
+        if (data.data) {
+          if (data.data.waba_id) { wabaId = data.data.waba_id; log('WABA ID', wabaId); }
+          if (data.data.phone_number_id) { phoneNumberId = data.data.phone_number_id; log('PHONE NUMBER ID', phoneNumberId); }
+          if (data.data.error_message) log('ERROR', data.data.error_message, 'err');
+        }
+      }
+    } catch (e) {}
+  });
+
+  // Finishes the whole thing server-side the moment we have both the code
+  // and the WABA/phone ids - no copy-pasting a 30-second code anywhere.
+  async function finishOnBackend(code) {
+    const city = document.getElementById('city').value;
+    const user = document.getElementById('user').value.trim();
+    const pass = document.getElementById('pass').value;
+    if (!user || !pass) {
+      log('ERROR', 'Enter your Admin Panel username and password above first.', 'err');
+      return;
+    }
+    if (!wabaId || !phoneNumberId) {
+      log('ERROR', 'Did not receive a WABA ID / Phone Number ID from the popup yet - try again.', 'err');
+      return;
+    }
+    log('STATUS', 'Exchanging code and saving to ' + city + ' ...');
+    try {
+      const res = await fetch('/api/admin/offices/' + encodeURIComponent(city) + '/whatsapp-embedded-signup', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Basic ' + btoa(user + ':' + pass),
+        },
+        body: JSON.stringify({ code, wabaId, phoneNumberId }),
+      });
+      const body = await res.json();
+      if (!res.ok) {
+        log('FAILED', (body.step ? '[' + body.step + '] ' : '') + (body.error || ('HTTP ' + res.status)), 'err');
+        return;
+      }
+      log('SAVED', city + ' now has this phone number\'s access token + WABA ID.', 'ok');
+      log('APP SUBSCRIBED TO WABA', body.subscribed ? 'yes' : ('no - ' + body.subscribeError), body.subscribed ? 'ok' : 'err');
+      log('DONE', 'Go check Admin Settings -> WhatsApp Numbers -> ' + city + ' to confirm, then set up the webhook (see the instructions you were given).', 'ok');
+    } catch (err) {
+      log('FAILED', err.message, 'err');
+    }
+  }
+
+  function launch() {
+    document.getElementById('connectBtn').disabled = true;
+    FB.login(function (response) {
+      document.getElementById('connectBtn').disabled = false;
+      if (response.authResponse && response.authResponse.code) {
+        log('CODE RECEIVED', 'exchanging immediately...');
+        finishOnBackend(response.authResponse.code);
+      } else {
+        log('STATUS', 'Cancelled or failed', 'err');
+      }
+    }, {
+      config_id: CONFIG_ID,
+      response_type: 'code',
+      override_default_response_type: true,
+      extras: {
+        setup: {},
+        featureType: 'whatsapp_business_app_onboarding',
+        sessionInfoVersion: '3'
+      }
+    });
+  }
+</script>
+<script async defer crossorigin="anonymous" src="https://connect.facebook.net/en_US/sdk.js"></script>
+</body>
+</html>
