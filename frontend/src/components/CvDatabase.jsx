@@ -85,7 +85,8 @@ export default function CvDatabase({ session }) {
   const [city, setCity] = useState('');
   const [submissions, setSubmissions] = useState([]);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState(null);
+  const [error, setError] = useState(null); // list load failure only
+  const [actionError, setActionError] = useState(null); // edit/download/QR failures - don't hide the table
   const [filterByDate, setFilterByDate] = useState(false);
   const [submissionDate, setSubmissionDate] = useState(todayIso());
   const [onlyShortlisted, setOnlyShortlisted] = useState(false);
@@ -139,7 +140,7 @@ export default function CvDatabase({ session }) {
       if (url && !qrDataUrls[office]) {
         QRCode.toDataURL(url, { width: 220, margin: 1 })
           .then((dataUrl) => setQrDataUrls((prev) => ({ ...prev, [office]: dataUrl })))
-          .catch((err) => setError(err.message));
+          .catch((err) => setActionError(err.message));
       }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -150,13 +151,16 @@ export default function CvDatabase({ session }) {
   }
 
   async function updateField(id, field, value) {
-    const prev = submissions;
+    const oldValue = submissions.find((s) => s.id === id)?.[field];
     setSubmissions((rows) => rows.map((s) => (s.id === id ? { ...s, [field]: value } : s)));
+    setActionError(null);
     try {
       await apiFetch(`/admin/cv-submissions/${id}`, { method: 'PATCH', body: JSON.stringify({ [field]: value }) });
     } catch (err) {
-      setSubmissions(prev); // revert on failure
-      setError(err.message);
+      // Revert only this field (and only if nothing newer replaced it), not
+      // the whole list - other concurrent edits may have succeeded.
+      setSubmissions((rows) => rows.map((s) => (s.id === id && s[field] === value ? { ...s, [field]: oldValue } : s)));
+      setActionError(err.message);
     }
   }
 
@@ -166,13 +170,13 @@ export default function CvDatabase({ session }) {
       await apiFetch(`/admin/cv-submissions/${id}`, { method: 'DELETE' });
       setSubmissions((prev) => prev.filter((s) => s.id !== id));
     } catch (err) {
-      setError(err.message);
+      setActionError(err.message);
     }
   }
 
   async function handleDownload() {
     setDownloading(true);
-    setError(null);
+    setActionError(null);
     try {
       const params = new URLSearchParams();
       if (hasOfficeChoice && city) params.set('city', city);
@@ -182,7 +186,7 @@ export default function CvDatabase({ session }) {
       const { blob, filename } = await apiDownload(`/admin/cv-submissions/export${qs ? `?${qs}` : ''}`);
       saveBlob(blob, filename);
     } catch (err) {
-      setError(err.message);
+      setActionError(err.message);
     } finally {
       setDownloading(false);
     }
@@ -285,6 +289,12 @@ export default function CvDatabase({ session }) {
 
       {loading && <p className="muted">Loading…</p>}
       {error && <p className="status-line error">{error}</p>}
+      {actionError && (
+        <p className="status-line error">
+          {actionError}{' '}
+          <button className="secondary" onClick={() => setActionError(null)} style={{ padding: '0 6px', fontSize: 11 }}>✕</button>
+        </p>
+      )}
 
       {!loading && !error && (
         <div className="table-scroll">

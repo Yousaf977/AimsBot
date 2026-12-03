@@ -925,6 +925,31 @@ CREATE TABLE IF NOT EXISTS interview_evaluations (
   updated_at INTEGER NOT NULL
 )`);
 
+// Learning from HR: when HR manually answers a question the bot couldn't,
+// that reply is kept here as a suggested answer (Learning Center shows it
+// pre-filled so HR can teach the bot with one click).
+for (const col of ['suggested_answer', 'suggested_by']) {
+  if (!columnExists('unanswered_questions', col)) db.exec(`ALTER TABLE unanswered_questions ADD COLUMN ${col} TEXT;`);
+}
+
+// Admin-editable bot message templates (Admin Settings -> Message Templates),
+// scoped per office and per hiring position. `city`/`role` use '*' to mean
+// "any" - the most specific match wins at send time (see
+// services/messageTemplates.js resolveTemplate). One row per scope, so two
+// HR users editing DIFFERENT scopes at the same time never overwrite each
+// other; `updated_at` is used for optimistic-concurrency checks when two
+// people edit the SAME scope.
+db.exec(`
+CREATE TABLE IF NOT EXISTS message_templates (
+  template_key TEXT NOT NULL,
+  city TEXT NOT NULL DEFAULT '*',
+  role TEXT NOT NULL DEFAULT '*',
+  body TEXT NOT NULL,
+  updated_at INTEGER NOT NULL,
+  updated_by TEXT,
+  PRIMARY KEY (template_key, city, role)
+)`);
+
 function getConfig(key, fallback = null) {
   const row = db.prepare('SELECT value FROM config WHERE key = ?').get(key);
   if (!row) return fallback;
@@ -988,6 +1013,19 @@ function seedFromEnv() {
       'knowledge',
       JSON.stringify(DEFAULT_COMPANY_KNOWLEDGE)
     );
+  }
+
+  // One-time migration: the old single, global interview-invite template
+  // (config key 'interview_invite_template') becomes the "All offices / All
+  // positions" row of the new scoped message_templates table.
+  const legacyInvite = db.prepare("SELECT value FROM config WHERE key = 'interview_invite_template'").get();
+  if (legacyInvite && legacyInvite.value && legacyInvite.value.trim()) {
+    db.prepare(
+      `INSERT INTO message_templates (template_key, city, role, body, updated_at, updated_by)
+       VALUES ('interview_invite', '*', '*', ?, ?, 'migration')
+       ON CONFLICT(template_key, city, role) DO NOTHING`
+    ).run(legacyInvite.value, Date.now());
+    db.prepare("DELETE FROM config WHERE key = 'interview_invite_template'").run();
   }
 }
 

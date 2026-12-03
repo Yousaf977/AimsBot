@@ -40,6 +40,10 @@ test.after(() => {
   }
 });
 
+// Sequential, not random - 80+ random 5-digit suffixes in one test collided
+// on leads(phone, living_city) every few runs (a flaky UNIQUE failure).
+let phoneSeq = 0;
+
 function insertLead(overrides = {}) {
   const now = Date.now();
   const info = db
@@ -48,7 +52,7 @@ function insertLead(overrides = {}) {
        VALUES (?, 'whatsapp', ?, 'Faisalabad', 'Faisalabad', 'Business Sales Executive', ?, ?, ?)`
     )
     .run(
-      overrides.phone || `+9230099${Math.floor(Math.random() * 100000)}`,
+      overrides.phone || `+9230099${String(++phoneSeq).padStart(5, '0')}`,
       overrides.name || 'Test Candidate',
       overrides.interviewDate ?? now + 24 * 60 * 60 * 1000,
       now,

@@ -1,7 +1,7 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { apiFetch } from '../api.js';
 import { formatDateTime as formatDate, getKarachiNow } from '../timeFormat.js';
-import { OUTCOME_OPTIONS } from '../outcomeOptions.js';
+import { OUTCOME_OPTIONS, parseOutcomes, serializeOutcomes, applyOutcomeChange, invertOutcomeChange, patchOutcome } from '../outcomeOptions.js';
 
 const CITIES = ['Faisalabad', 'Lahore', 'Islamabad'];
 const WEEKDAY_LABELS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
@@ -32,6 +32,7 @@ function buildMonthGrid(viewMonth) {
 
 function LeadDetailPanel({ lead, onClose, onSetOutcome }) {
   if (!lead) return null;
+  const outcomes = parseOutcomes(lead.interview_outcome);
   return (
     <div
       style={{
@@ -62,8 +63,28 @@ function LeadDetailPanel({ lead, onClose, onSetOutcome }) {
         </table>
         <div style={{ marginTop: 14 }}>
           <label className="muted" style={{ display: 'block', marginBottom: 4, fontSize: 12.5 }}>Interview outcome</label>
-          <select value={lead.interview_outcome || ''} onChange={(e) => onSetOutcome(lead, e.target.value || null)}>
-            {OUTCOME_OPTIONS.map((o) => (
+          <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap', marginBottom: outcomes.length > 0 ? 6 : 0 }}>
+            {outcomes.map((outcomeVal) => (
+              <div key={outcomeVal} style={{ display: 'flex', alignItems: 'center', gap: 3, background: 'var(--accent-soft)', padding: '3px 6px', borderRadius: 2, fontSize: 12 }}>
+                <span>{OUTCOME_OPTIONS.find((o) => o.value === outcomeVal)?.label || outcomeVal}</span>
+                <button
+                  onClick={() => onSetOutcome(lead, { remove: [outcomeVal] })}
+                  style={{ background: 'none', border: 'none', cursor: 'pointer', color: '#888', padding: 0 }}
+                >
+                  ✕
+                </button>
+              </div>
+            ))}
+          </div>
+          <select
+            value=""
+            onChange={(e) => {
+              const val = e.target.value;
+              if (val && !outcomes.includes(val)) onSetOutcome(lead, { add: [val] });
+            }}
+          >
+            <option value="">Add outcome...</option>
+            {OUTCOME_OPTIONS.filter((o) => o.value).map((o) => (
               <option key={o.value} value={o.value}>{o.label}</option>
             ))}
           </select>
@@ -90,6 +111,8 @@ export default function InterviewScheduler({ session }) {
   });
   const [selectedDay, setSelectedDay] = useState(null);
   const [selectedLead, setSelectedLead] = useState(null);
+  const outcomeWriteSeq = useRef(0);
+  const pendingOutcomeWrites = useRef(0);
 
   // Polled (not just loaded once) so an interview whose lead was deleted
   // elsewhere - e.g. its conversation/social chat was deleted, which now
@@ -112,9 +135,12 @@ export default function InterviewScheduler({ session }) {
     function load(isFirstLoad) {
       if (isFirstLoad) setLoading(true);
       const query = hasOfficeChoice && city ? `?city=${encodeURIComponent(city)}` : '';
+      const seqAtStart = outcomeWriteSeq.current;
       apiFetch(`/admin/interviews${query}`)
         .then((data) => {
           if (cancelled) return;
+          // Skip polls that raced a local outcome write (would revert it).
+          if (!isFirstLoad && (pendingOutcomeWrites.current > 0 || seqAtStart !== outcomeWriteSeq.current)) return;
           setInterviews(data.interviews);
           setError(null);
         })
@@ -167,16 +193,26 @@ export default function InterviewScheduler({ session }) {
     }
   }, [interviews, selectedLead]);
 
-  async function setOutcome(lead, outcomes) {
+  // change = {add:[x]} or {remove:[x]}; applied optimistically from latest state.
+  async function setOutcome(lead, change) {
+    const update = (fn) => setInterviews((prev) => prev.map((l) => (l.id === lead.id ? { ...l, interview_outcome: fn(l.interview_outcome) } : l)));
+    outcomeWriteSeq.current++;
+    pendingOutcomeWrites.current++;
+    update((raw) => applyOutcomeChange(raw, change));
     try {
-      await apiFetch(`/admin/leads/${lead.id}/interview-outcome`, { method: 'PATCH', body: JSON.stringify({ outcomes: outcomes || null }) });
-      const storedOutcomes = outcomes ? JSON.stringify(outcomes) : null;
-      setInterviews((prev) => prev.map((l) => (l.id === lead.id ? { ...l, interview_outcome: storedOutcomes } : l)));
-      setSelectedLead((prev) => (prev && prev.id === lead.id ? { ...prev, interview_outcome: storedOutcomes } : prev));
+      const outcomes = await patchOutcome(apiFetch, lead.id, change);
+      if (outcomes && pendingOutcomeWrites.current === 1) update(() => serializeOutcomes(outcomes));
     } catch (err) {
+      update((raw) => applyOutcomeChange(raw, invertOutcomeChange(change)));
       setError(err.message);
+    } finally {
+      pendingOutcomeWrites.current--;
+      outcomeWriteSeq.current++;
     }
   }
+
+  // Popup reads the live row so outcome edits and polls show up in it.
+  const openLead = selectedLead ? interviews.find((l) => l.id === selectedLead.id) || selectedLead : null;
 
   const grid = buildMonthGrid(viewMonth);
   const today = getKarachiNow();
@@ -246,16 +282,7 @@ export default function InterviewScheduler({ session }) {
             </h4>
             {dayLeads.length === 0 && <p className="muted">No interviews scheduled this day.</p>}
             {dayLeads.map((lead) => {
-              let parseOutcomes = [];
-              if (lead.interview_outcome) {
-                try {
-                  parseOutcomes = JSON.parse(lead.interview_outcome);
-                  if (!Array.isArray(parseOutcomes)) parseOutcomes = [lead.interview_outcome];
-                } catch {
-                  parseOutcomes = [lead.interview_outcome];
-                }
-              }
-              const outcomes = parseOutcomes;
+              const outcomes = parseOutcomes(lead.interview_outcome);
               return (
                 <div
                   key={lead.id}
@@ -274,10 +301,7 @@ export default function InterviewScheduler({ session }) {
                           <div key={outcomeVal} style={{ display: 'flex', alignItems: 'center', gap: 3, background: 'white', padding: '3px 6px', borderRadius: 2, fontSize: 12 }}>
                             <span>{outcomeLabel}</span>
                             <button
-                              onClick={() => {
-                                const next = outcomes.filter((o) => o !== outcomeVal);
-                                setOutcome(lead, next.length > 0 ? next : null);
-                              }}
+                              onClick={() => setOutcome(lead, { remove: [outcomeVal] })}
                               style={{ background: 'none', border: 'none', cursor: 'pointer', color: '#888', padding: 0 }}
                             >
                               ✕
@@ -292,7 +316,7 @@ export default function InterviewScheduler({ session }) {
                       onChange={(e) => {
                         const val = e.target.value;
                         if (val && !outcomes.includes(val)) {
-                          setOutcome(lead, [...outcomes, val]);
+                          setOutcome(lead, { add: [val] });
                         }
                         e.target.value = '';
                       }}
@@ -312,7 +336,7 @@ export default function InterviewScheduler({ session }) {
         </div>
       )}
 
-      <LeadDetailPanel lead={selectedLead} onClose={() => setSelectedLead(null)} onSetOutcome={setOutcome} />
+      <LeadDetailPanel lead={openLead} onClose={() => setSelectedLead(null)} onSetOutcome={setOutcome} />
     </div>
   );
 }

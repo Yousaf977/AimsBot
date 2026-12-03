@@ -117,10 +117,35 @@ async function findRowByPhone(sheets, spreadsheetId, city, phone) {
   return null;
 }
 
+// Every row mutation on a city tab (upsert/delete) runs one at a time, in
+// call order, through this per-city promise chain. Row numbers are looked up
+// and used inside the same turn of the chain, so a delete (which shifts every
+// row below it up) can never land between another write's lookup and its
+// update - which used to overwrite the NEXT candidate's row - and two
+// concurrent upserts of a new lead can't both append a duplicate. FIFO order
+// also means the Sheet ends up with whichever write the DB saw last.
+const cityLocks = new Map(); // city -> tail promise
+
+function withCityLock(city, fn) {
+  const prev = cityLocks.get(city) || Promise.resolve();
+  const run = prev.then(fn, fn);
+  const tail = run.catch(() => {});
+  cityLocks.set(city, tail);
+  tail.then(() => {
+    if (cityLocks.get(city) === tail) cityLocks.delete(city);
+  });
+  return run;
+}
+
 // Inserts a new lead row, or updates the existing one for that phone number
 // within the given city's tab - never creates a duplicate row for the same
-// candidate/city pair, per spec Section 5.
-async function upsertLeadRow(city, lead) {
+// candidate/city pair, per spec Section 5. Not `async` on purpose: the lock
+// must be queued synchronously, in the caller's order.
+function upsertLeadRow(city, lead) {
+  return withCityLock(city, () => upsertLeadRowUnlocked(city, lead));
+}
+
+async function upsertLeadRowUnlocked(city, lead) {
   const sheets = getSheets();
   const spreadsheetId = getSpreadsheetId();
   if (!sheets || !spreadsheetId) {
@@ -216,7 +241,11 @@ async function listLeadsForCity(city) {
 // deleted chat's Sheet row should disappear too, not just the local record.
 // A silent no-op if the row/tab/candidate can't be found - deleting
 // something that isn't there isn't an error.
-async function deleteLeadRow(city, phone) {
+function deleteLeadRow(city, phone) {
+  return withCityLock(city, () => deleteLeadRowUnlocked(city, phone));
+}
+
+async function deleteLeadRowUnlocked(city, phone) {
   const sheets = getSheets();
   const spreadsheetId = getSpreadsheetId();
   if (!sheets || !spreadsheetId) return;

@@ -15,6 +15,15 @@ function clearCredentials() {
   sessionStorage.removeItem(SESSION_KEY);
 }
 
+// App.jsx listens for this and returns to the Login screen.
+const UNAUTHORIZED_EVENT = 'aimsbot:unauthorized';
+
+function handleUnauthorized() {
+  const hadCredentials = !!getCredentials();
+  clearCredentials();
+  if (hadCredentials && typeof window !== 'undefined') window.dispatchEvent(new Event(UNAUTHORIZED_EVENT));
+}
+
 function getSession() {
   const raw = sessionStorage.getItem(SESSION_KEY);
   return raw ? JSON.parse(raw) : null;
@@ -41,7 +50,7 @@ async function apiFetch(path, options = {}) {
   });
 
   if (res.status === 401) {
-    clearCredentials();
+    handleUnauthorized();
     const err = new Error('Authentication required.');
     err.status = 401;
     throw err;
@@ -68,7 +77,7 @@ async function apiFetch(path, options = {}) {
 async function apiDownload(path) {
   const res = await fetch(`/api${path}`, { headers: authHeader() });
   if (res.status === 401) {
-    clearCredentials();
+    handleUnauthorized();
     const err = new Error('Authentication required.');
     err.status = 401;
     throw err;
@@ -103,7 +112,7 @@ async function apiDownloadPost(path, body) {
     body: JSON.stringify(body),
   });
   if (res.status === 401) {
-    clearCredentials();
+    handleUnauthorized();
     const err = new Error('Authentication required.');
     err.status = 401;
     throw err;
@@ -155,4 +164,4 @@ async function tryLogin(username, password) {
   }
 }
 
-export { apiFetch, apiDownload, apiDownloadPost, saveBlob, tryLogin, getCredentials, clearCredentials, getSession };
+export { apiFetch, apiDownload, apiDownloadPost, saveBlob, tryLogin, getCredentials, clearCredentials, getSession, UNAUTHORIZED_EVENT };

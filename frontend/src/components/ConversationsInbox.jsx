@@ -194,7 +194,13 @@ export default function ConversationsInbox({ session, openRequest, onThreadOpene
   const [conversations, setConversations] = useState([]);
   const [selected, setSelected] = useState(null);
   const [thread, setThread] = useState([]);
-  const [draft, setDraft] = useState('');
+  // Reply drafts are kept per contact so a half-typed reply never follows HR
+  // to a different candidate.
+  const [drafts, setDrafts] = useState({});
+  const draftKey = `${office}|${selected}`;
+  const draft = drafts[draftKey] || '';
+  const setDraft = (value) => setDrafts((d) => ({ ...d, [draftKey]: value }));
+  const sendingRef = useRef(false);
   const [sending, setSending] = useState(false);
   const [error, setError] = useState(null);
   const [attaching, setAttaching] = useState(false);
@@ -267,13 +273,22 @@ export default function ConversationsInbox({ session, openRequest, onThreadOpene
   }, [openRequest?.token]);
 
   useEffect(() => {
+    // Don't show the previous contact's bubbles under the new header.
+    setThread([]);
     if (!selected) return;
     let cancelled = false;
     let isFirstLoad = true;
+    let reqSeq = 0;
+    let lastApplied = 0;
     function poll() {
-      apiFetch(`/admin/conversations/${encodeURIComponent(selected)}/messages${officeQuery(office)}`)
+      const req = ++reqSeq;
+      // Only the initial open marks the thread read; background polls don't.
+      const markRead = req === 1 ? '' : '&markRead=0';
+      apiFetch(`/admin/conversations/${encodeURIComponent(selected)}/messages${officeQuery(office)}${markRead}`)
         .then((data) => {
-          if (cancelled) return;
+          // Ignore a slow older poll that resolves after a newer one.
+          if (cancelled || req < lastApplied) return;
+          lastApplied = req;
           setThread(data.messages);
           // Immediately refetch unread counts when first opening a thread,
           // so the badge updates instantly instead of waiting up to 3s for
@@ -310,6 +325,22 @@ export default function ConversationsInbox({ session, openRequest, onThreadOpene
     wasAtBottomRef.current = true;
     setShowNumber(false);
     wantsAutoCallRef.current = null; // don't auto-call a contact HR has since navigated away from
+    setError(null);
+  }, [selected]);
+
+  // Discard any in-progress voice note on contact switch or unmount, so the
+  // mic is released and nothing gets sent to the previous contact.
+  useEffect(() => {
+    return () => {
+      const r = mediaRecorderRef.current;
+      mediaRecorderRef.current = null;
+      if (r && r.state !== 'inactive') {
+        r.onstop = null;
+        try { r.stop(); } catch { /* already stopped */ }
+        r.stream.getTracks().forEach((t) => t.stop());
+        setRecording(false);
+      }
+    };
   }, [selected]);
 
   // Applies a fresh permission status for `contactId`, from either the WS
@@ -421,11 +452,17 @@ export default function ConversationsInbox({ session, openRequest, onThreadOpene
 
   async function toggleTakeover() {
     const next = !selectedConv.humanTakeover;
-    await apiFetch(`/admin/conversations/${encodeURIComponent(selected)}/takeover${officeQuery(office)}`, {
-      method: 'POST',
-      body: JSON.stringify({ enabled: next }),
-    });
-    setConversations((prev) => prev.map((c) => (c.contactId === selected ? { ...c, humanTakeover: next } : c)));
+    const contactId = selected;
+    setError(null);
+    try {
+      await apiFetch(`/admin/conversations/${encodeURIComponent(contactId)}/takeover${officeQuery(office)}`, {
+        method: 'POST',
+        body: JSON.stringify({ enabled: next }),
+      });
+      setConversations((prev) => prev.map((c) => (c.contactId === contactId ? { ...c, humanTakeover: next } : c)));
+    } catch (err) {
+      setError(err.message);
+    }
   }
 
   async function deleteConversation() {
@@ -446,18 +483,24 @@ export default function ConversationsInbox({ session, openRequest, onThreadOpene
   }
 
   async function sendReply() {
-    if (!draft.trim()) return;
+    // Ref guard: a fast double Enter must not send the same reply twice.
+    if (sendingRef.current || !draft.trim()) return;
+    sendingRef.current = true;
+    const key = draftKey;
+    const sentDraft = draft;
     setSending(true);
     setError(null);
     try {
       await apiFetch(`/admin/conversations/${encodeURIComponent(selected)}/reply${officeQuery(office)}`, {
         method: 'POST',
-        body: JSON.stringify({ text: draft.trim() }),
+        body: JSON.stringify({ text: sentDraft.trim() }),
       });
-      setDraft('');
+      // Only clear if HR hasn't typed more while the send was in flight.
+      setDrafts((d) => (d[key] === sentDraft ? { ...d, [key]: '' } : d));
     } catch (err) {
       setError(err.message);
     } finally {
+      sendingRef.current = false;
       setSending(false);
     }
   }
@@ -719,7 +762,6 @@ export default function ConversationsInbox({ session, openRequest, onThreadOpene
                         {sending ? 'Sending…' : 'Send'}
                       </button>
                     </div>
-                    {error && <p className="status-line error">{error}</p>}
                   </>
                 ) : (
                   <p className="muted" style={{ margin: 0, fontSize: 13 }}>
@@ -727,6 +769,7 @@ export default function ConversationsInbox({ session, openRequest, onThreadOpene
                     stays silent here until you turn it back off.
                   </p>
                 )}
+                {error && <p className="status-line error">{error}</p>}
               </div>
             </>
           )}

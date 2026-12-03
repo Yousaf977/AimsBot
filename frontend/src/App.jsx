@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { getCredentials, getSession, clearCredentials } from './api.js';
+import { getCredentials, getSession, clearCredentials, UNAUTHORIZED_EVENT } from './api.js';
 import Login from './components/Login.jsx';
 import Icon from './components/Icon.jsx';
 import DashboardOverview from './components/DashboardOverview.jsx';
@@ -388,6 +388,13 @@ export default function App() {
   // else in the object changed.
   const [notificationOpen, setNotificationOpen] = useState(null);
 
+  // Any 401 (password reset, revoked account) returns to the Login screen.
+  useEffect(() => {
+    const onUnauthorized = () => setSession(null);
+    window.addEventListener(UNAUTHORIZED_EVENT, onUnauthorized);
+    return () => window.removeEventListener(UNAUTHORIZED_EVENT, onUnauthorized);
+  }, []);
+
   function handleNotificationSelect(item) {
     setTab(item.kind === 'social' ? 'socialchats' : 'conversations');
     setNotificationOpen({ kind: item.kind, contactId: item.contactId, office: item.office, token: Date.now() });
@@ -612,7 +619,7 @@ export default function App() {
               {metaSubTab === 'offices' && (
                 <div className="grid-cards">
                   {(isRestrictedAdmin ? offices.filter((o) => session.offices?.includes(o.city)) : offices).map((office) => (
-                    <OfficeCard key={office.city} office={office} onChanged={loadOffices} />
+                    <OfficeCard key={office.city} office={office} onChanged={loadOffices} canManageNumbers={isAdmin} />
                   ))}
                 </div>
               )}

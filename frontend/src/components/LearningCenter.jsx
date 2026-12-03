@@ -3,7 +3,9 @@ import { apiFetch } from '../api.js';
 import { formatDateTime as formatDate } from '../timeFormat.js';
 
 function UnansweredRow({ item, onDismiss, onTeach }) {
-  const [answer, setAnswer] = useState('');
+  // HR's own manual reply to this candidate, pre-filled so teaching the bot
+  // is one click (edit first if it was personal to that candidate).
+  const [answer, setAnswer] = useState(item.suggested_answer || '');
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState(null);
 
@@ -27,6 +29,11 @@ function UnansweredRow({ item, onDismiss, onTeach }) {
       <td style={{ textTransform: 'capitalize' }}>{item.channel}</td>
       <td>{item.question}</td>
       <td>
+        {item.suggested_answer && (
+          <p className="muted" style={{ margin: '0 0 4px', fontSize: 11.5 }}>
+            ✨ Filled from HR's reply in the chat - check it's general (not personal to this candidate), then Save &amp; Teach.
+          </p>
+        )}
         <textarea
           rows={2}
           value={answer}

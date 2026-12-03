@@ -40,6 +40,21 @@ const { errorSanitizer } = require('./middleware/security');
 const app = express();
 const PORT = process.env.PORT || 3000;
 
+// Behind ngrok / a local reverse proxy every request reaches Node from
+// loopback, so without this req.ip is the same for every user (and Meta),
+// and the rate limiter + login lockout would treat them all as one client.
+// 'loopback' only trusts X-Forwarded-For when the direct peer is local, so
+// a remote client can't spoof its IP. Override with TRUST_PROXY (e.g. "1"
+// for one hop of a non-local proxy) if deployed differently.
+function parseTrustProxy(value) {
+  if (value === undefined || value === '') return 'loopback';
+  if (value === 'true') return true;
+  if (value === 'false') return false;
+  if (/^\d+$/.test(value)) return Number(value);
+  return value; // e.g. "loopback, 10.0.0.0/8"
+}
+app.set('trust proxy', parseTrustProxy(process.env.TRUST_PROXY));
+
 // Security middleware (Helmet + CORS)
 app.use(helmetMiddleware);
 app.use(cors());

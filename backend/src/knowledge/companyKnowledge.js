@@ -91,6 +91,11 @@ const DEFAULT_COMPANY_KNOWLEDGE = {
   basicSalaryNote:
     'Additional details like bonuses and increments are discussed during the interview.',
 
+  // Eligibility answered when a candidate asks e.g. "minimum age to apply?"
+  // - editable in Company Info. Empty = the bot has no answer and forwards
+  // the question to HR instead of guessing.
+  hiringRequirements: '',
+
   // Currently open job role(s) - editable in Admin Panel, not permanently hardcoded.
   openRoles: [
     {
@@ -167,21 +172,57 @@ function officeNames() {
 // offered different pay for the same job. Falls back to the role's own value
 // (older data) and then the company-wide default, so existing setups keep
 // working unchanged until an office gets its own figures.
+//
+// Every field an office can set per position (Company Info > Offices >
+// Hiring details): salary, workingHours, interviewWindow, jobDetails,
+// requirements. Each falls back office+position -> position -> company-wide
+// default, so a blank field never sends an empty value to a candidate.
+function pick(...vals) {
+  for (const v of vals) {
+    if (v === 0) return v;
+    if (v != null && String(v).trim() !== '') return v;
+  }
+  return '';
+}
+
 function roleTerms(k, city, role) {
-  const officeRole = k.offices?.[city]?.roles?.[role.title] || {};
+  const office = k.offices?.[city] || {};
+  const officeRole = office.roles?.[role?.title] || {};
+  const baseRole = (k.openRoles || []).find((r) => r.title === role?.title) || role || {};
   return {
-    salary: officeRole.salary || role.salary || k.basicSalary,
-    workingHours: officeRole.workingHours || role.workingHours || k.workingHours,
+    salary: pick(officeRole.salary, baseRole.salary, k.basicSalary),
+    workingHours: pick(officeRole.workingHours, baseRole.workingHours, k.workingHours),
+    interviewWindow: pick(officeRole.interviewWindow, office.interviewWindow),
+    jobDetails: pick(officeRole.jobDetails, baseRole.jobDetails),
+    requirements: pick(officeRole.requirements, baseRole.requirements, k.hiringRequirements),
   };
+}
+
+// Whether `city` is currently hiring for this position (Company Info >
+// Offices > Hiring details > "Hiring at <city>"). Defaults to open, so
+// existing setups are unchanged until HR switches a city off.
+function isRoleOpenAt(k, city, title) {
+  return k.offices?.[city]?.roles?.[title]?.hiring !== false;
+}
+
+// Open positions at one city - or, with no city, positions open in at least
+// one office (what's offered before the candidate has picked their city).
+function openRolesAt(k, city) {
+  const roles = k.openRoles || [];
+  if (city) return roles.filter((r) => isRoleOpenAt(k, city, r.title));
+  const cities = Object.keys(k.offices || {});
+  return roles.filter((r) => cities.some((c) => isRoleOpenAt(k, c, r.title)));
 }
 
 // Every office x open-role combination, flattened - what the salary and
 // working-hours answers list, so each office's figures are always shown
-// separately instead of one number standing in for all of them.
+// separately instead of one number standing in for all of them. Positions an
+// office isn't hiring for are left out.
 function officeRoleRows(k) {
   const rows = [];
   for (const city of Object.keys(k.offices || {})) {
     for (const role of k.openRoles || []) {
+      if (!isRoleOpenAt(k, city, role.title)) continue;
       rows.push({ city, title: role.title, ...roleTerms(k, city, role) });
     }
   }
@@ -191,7 +232,10 @@ function officeRoleRows(k) {
 // Renders the full knowledge base as a compact text block for use as the
 // Groq LLM system-prompt context (kept under ~30-word ANSWER constraint
 // separately - this is just the source material, not the answer format).
-function toKnowledgeText(knowledge) {
+// `includePolicies: false` leaves out the long employee-policy section (about
+// half the text) - the Groq account's per-minute token budget is small, so
+// it's only sent when the question is actually about rules/leave/late etc.
+function toKnowledgeText(knowledge, { includePolicies = true } = {}) {
   const k = knowledge || DEFAULT_COMPANY_KNOWLEDGE;
   const offices = Object.entries(k.offices)
     .map(
@@ -200,14 +244,23 @@ function toKnowledgeText(knowledge) {
     )
     .join('\n');
   const services = k.coreServices.map((s) => `${s.name} - ${s.description}`).join('; ');
-  const roles = k.openRoles.map((r) => r.title).join(', ');
+  const roles = openRolesAt(k).map((r) => r.title).join(', ');
   // Each role can optionally override the company-wide default salary/hours
   // (see CompanyInfoEditor.jsx) - spelled out per role here so the LLM can
   // answer "what's the salary for X" correctly even when roles differ,
   // rather than only ever knowing the one global figure.
   const rolesDetail = officeRoleRows(k)
-    .map((r) => `${r.city} - ${r.title}: salary PKR ${r.salary}, working hours ${r.workingHours}`)
+    .map((r) => {
+      const parts = [`salary PKR ${r.salary}`, `working hours ${r.workingHours}`];
+      if (r.interviewWindow) parts.push(`walk-in interview timing ${r.interviewWindow}`);
+      if (r.jobDetails) parts.push(`job details: ${r.jobDetails}`);
+      if (r.requirements) parts.push(`requirements/eligibility: ${r.requirements}`);
+      return `${r.city} - ${r.title}: ${parts.join(', ')}`;
+    })
     .join('\n');
+  const hiringRequirements = k.hiringRequirements
+    ? `\nGeneral hiring requirements / eligibility (age, education, etc.): ${k.hiringRequirements}`
+    : '';
 
   const profile = k.companyProfile;
   const policies = k.companyPolicies;
@@ -219,11 +272,13 @@ Campaigns: ${profile.campaigns}
 Certifications: ${profile.certifications}`
     : '';
 
-  const policiesText = policies
-    ? Object.entries(policies)
-        .map(([, text]) => text)
-        .join('\n')
-    : '';
+  const policiesText = !policies
+    ? ''
+    : includePolicies
+      ? Object.entries(policies)
+          .map(([, text]) => text)
+          .join('\n')
+      : '(Detailed employee policies - leave, late arrival, dress code, resignation, conduct, IT - exist but are not included here. If the question is about them, reply NOT_RELEVANT.)';
 
   return `Company: ${k.companyName}
 Founded: ${k.founded}
@@ -231,19 +286,27 @@ Legacy: ${k.legacy}
 Leadership: ${k.leadership.map((l) => `${l.name} (${l.title})`).join(', ')}
 Core Services: ${services}
 Employee Benefits: Women empowerment - ${k.employeeBenefits.womenEmpowerment}. ${k.employeeBenefits.fuelTransportAllowance}. Growth: ${k.employeeBenefits.growthLadder}.
-Working Hours: ${k.workingHours}
+Working Hours: see "Salary and working hours by office and role" below (those per-office figures always take priority)
 Work Arrangement: ${k.workArrangement}
 Holiday Schedule: ${k.holidaySchedule}
 Offices:
 ${offices}
-Basic Salary: PKR ${k.basicSalary} for ${roles}. ${k.basicSalaryNote}
-Open Roles: ${roles}
+Salary note: ${k.basicSalaryNote}
+Open Roles: ${roles} (only the office/role combinations listed below are currently hiring)
 Salary and working hours by office and role (each office can offer different pay for the same role - when asked about a salary or role, answer with the figure for the office the candidate means, and list each office if they didn't name one):
-${rolesDetail}
+${rolesDetail}${hiringRequirements}
 Social Links: Facebook ${k.socialLinks.facebook}, LinkedIn ${k.socialLinks.linkedin}, Instagram ${k.socialLinks.instagram}, YouTube ${k.socialLinks.youtube}
 ${profileText}
 Company Policies (share when a candidate asks about rules/culture/what it's like to work here):
 ${policiesText}`;
 }
 
-module.exports = { DEFAULT_COMPANY_KNOWLEDGE, officeNames, toKnowledgeText, roleTerms, officeRoleRows };
+module.exports = {
+  DEFAULT_COMPANY_KNOWLEDGE,
+  officeNames,
+  toKnowledgeText,
+  roleTerms,
+  officeRoleRows,
+  isRoleOpenAt,
+  openRolesAt,
+};

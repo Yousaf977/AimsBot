@@ -34,10 +34,15 @@ async function waitForIceGatheringComplete(pc) {
 
 export default function CallManager({ session }) {
   const [incoming, setIncoming] = useState(null); // { waCallId, office, contactId, sdpOffer }
-  const [activeCall, setActiveCall] = useState(null); // { waCallId, contactId, office, direction, connectedAt }
+  const [activeCall, setActiveCallState] = useState(null); // { waCallId, contactId, office, direction, connectedAt }
   const [muted, setMuted] = useState(false);
   const [elapsed, setElapsed] = useState(0);
   const [error, setError] = useState(null);
+  // Mirrors activeCall synchronously - the WS subscription closure is created
+  // once, so it must read the current call from here to match event ids.
+  const activeCallRef = useRef(null);
+  // Outbound call hung up before call_initiated gave us its waCallId.
+  const pendingHangupRef = useRef(null);
   const pcRef = useRef(null);
   const audioRef = useRef(null);
   const localStreamRef = useRef(null);
@@ -54,6 +59,12 @@ export default function CallManager({ session }) {
     const id = setInterval(() => setElapsed(Math.floor((Date.now() - activeCall.connectedAt) / 1000)), 1000);
     return () => clearInterval(id);
   }, [activeCall?.connectedAt]);
+
+  function setActiveCall(next) {
+    const value = typeof next === 'function' ? next(activeCallRef.current) : next;
+    activeCallRef.current = value;
+    setActiveCallState(value);
+  }
 
   function teardown() {
     pcRef.current?.close();
@@ -78,6 +89,8 @@ export default function CallManager({ session }) {
   }
 
   async function startOutboundCall(contactId, office, contactName) {
+    // One call at a time (the active-call bar is already showing).
+    if (pcRef.current || activeCallRef.current) return;
     setError(null);
     try {
       const pc = createPeerConnection();
@@ -146,27 +159,42 @@ export default function CallManager({ session }) {
           hasFocus: document.hasFocus(),
         });
       } else if (msg.type === 'call_initiated') {
+        // HR already hung up while this was in flight - end it on WhatsApp too.
+        const pending = pendingHangupRef.current;
+        if (pending && pending.contactId === msg.contactId) {
+          pendingHangupRef.current = null;
+          callClient.send({ type: 'hangup', waCallId: msg.waCallId, office: pending.office });
+          return;
+        }
+        const cur = activeCallRef.current;
+        if (!cur || cur.direction !== 'outbound' || cur.waCallId || cur.contactId !== msg.contactId) return;
         // The server confirmed Meta actually accepted the call request - the
         // "no response at all" timeout no longer applies once we know that.
         clearTimeout(callTimeoutRef.current);
-        setActiveCall((prev) => (prev && prev.contactId === msg.contactId ? { ...prev, waCallId: msg.waCallId } : prev));
+        setActiveCall({ ...cur, waCallId: msg.waCallId });
       } else if (msg.type === 'call_answered') {
-        // The candidate answered OUR outbound call - their SDP answer arrives here.
+        // The candidate answered OUR outbound call - their SDP answer arrives
+        // here. Broadcast office-wide, so only act on our own call id.
+        const cur = activeCallRef.current;
+        if (!cur?.waCallId || cur.waCallId !== msg.waCallId || cur.direction !== 'outbound') return;
         clearTimeout(callTimeoutRef.current);
-        if (pcRef.current) {
-          await pcRef.current.setRemoteDescription({ type: 'answer', sdp: msg.sdp });
-          setActiveCall((prev) => (prev ? { ...prev, connectedAt: Date.now() } : prev));
+        const pc = pcRef.current;
+        if (pc && pc.signalingState === 'have-local-offer') {
+          await pc.setRemoteDescription({ type: 'answer', sdp: msg.sdp });
+          setActiveCall((prev) => (prev && prev.waCallId === msg.waCallId ? { ...prev, connectedAt: Date.now() } : prev));
         }
       } else if (msg.type === 'call_ended') {
-        setActiveCall((prev) => (prev?.waCallId === msg.waCallId ? null : prev));
         setIncoming((prev) => (prev?.waCallId === msg.waCallId ? null : prev));
-        if (pcRef.current) teardown();
+        // Broadcast office-wide - only tear down if it's OUR call that ended.
+        if (activeCallRef.current?.waCallId && activeCallRef.current.waCallId === msg.waCallId) teardown();
       } else if (msg.type === 'call_permission_updated') {
         // ConversationsInbox subscribes to this itself for its own UI; no
         // action needed here.
       } else if (msg.type === 'call_error') {
         setError(msg.error);
-        teardown();
+        // Errors without a call id belong to a pending outbound offer.
+        const cur = activeCallRef.current;
+        if (!msg.waCallId || (cur?.waCallId && cur.waCallId === msg.waCallId)) teardown();
       }
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -174,10 +202,13 @@ export default function CallManager({ session }) {
 
   async function acceptIncoming() {
     if (!incoming) return;
+    const ringing = incoming;
     setError(null);
+    // Already on a call: end it properly first instead of leaking its pc/mic.
+    if (pcRef.current || activeCallRef.current) hangup();
     try {
       const pc = createPeerConnection();
-      await pc.setRemoteDescription({ type: 'offer', sdp: incoming.sdpOffer });
+      await pc.setRemoteDescription({ type: 'offer', sdp: ringing.sdpOffer });
 
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       localStreamRef.current = stream;
@@ -187,11 +218,11 @@ export default function CallManager({ session }) {
       await pc.setLocalDescription(answer);
       await waitForIceGatheringComplete(pc);
 
-      callClient.send({ type: 'call_accept', waCallId: incoming.waCallId, office: incoming.office, sdp: pc.localDescription.sdp });
+      callClient.send({ type: 'call_accept', waCallId: ringing.waCallId, office: ringing.office, sdp: pc.localDescription.sdp });
       setActiveCall({
-        waCallId: incoming.waCallId,
-        contactId: incoming.contactId,
-        office: incoming.office,
+        waCallId: ringing.waCallId,
+        contactId: ringing.contactId,
+        office: ringing.office,
         direction: 'inbound',
         connectedAt: Date.now(),
       });
@@ -229,8 +260,16 @@ export default function CallManager({ session }) {
   }, [incoming]);
 
   function hangup() {
-    if (activeCall?.waCallId) {
-      callClient.send({ type: 'hangup', waCallId: activeCall.waCallId, office: activeCall.office });
+    const cur = activeCallRef.current;
+    if (cur?.waCallId) {
+      callClient.send({ type: 'hangup', waCallId: cur.waCallId, office: cur.office });
+    } else if (cur?.direction === 'outbound') {
+      // No waCallId yet - hang up as soon as call_initiated delivers it.
+      const pending = { contactId: cur.contactId, office: cur.office };
+      pendingHangupRef.current = pending;
+      setTimeout(() => {
+        if (pendingHangupRef.current === pending) pendingHangupRef.current = null;
+      }, 30000);
     }
     teardown();
   }
@@ -276,7 +315,7 @@ export default function CallManager({ session }) {
         </div>
       )}
 
-      {activeCall && !incoming && (
+      {activeCall && (
         <div
           style={{
             position: 'fixed',

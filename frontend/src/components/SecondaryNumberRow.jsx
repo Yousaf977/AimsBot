@@ -5,7 +5,8 @@ import { apiFetch } from '../api.js';
 // office's own Phone Number ID/Access Token/WABA ID/Test/Subscribe fields,
 // scoped to just this one extra number. Saving/testing here never touches
 // the office's primary credentials.
-export default function SecondaryNumberRow({ city, number, onChanged }) {
+// canManage: Save/Remove hit root-admin-only routes; Test/Subscribe don't.
+export default function SecondaryNumberRow({ city, number, onChanged, canManage = false }) {
   const [accessToken, setAccessToken] = useState('');
   const [label, setLabel] = useState(number.label || '');
   const [wabaId, setWabaId] = useState(number.wabaId || '');
@@ -101,28 +102,35 @@ export default function SecondaryNumberRow({ city, number, onChanged }) {
   return (
     <div className="card" style={{ background: 'var(--card-bg-alt, #f7f8fa)', marginTop: 10 }}>
       <div className="button-row" style={{ marginTop: 0, justifyContent: 'space-between' }}>
-        <strong>{number.phoneNumberId}</strong>
-        <button className="secondary" onClick={handleRemove} disabled={removing} style={{ padding: '2px 8px' }}>
-          {removing ? 'Removing…' : 'Remove'}
-        </button>
+        <strong>{number.phoneNumberId}{!canManage && number.label ? ` - ${number.label}` : ''}</strong>
+        {canManage && (
+          <button className="secondary" onClick={handleRemove} disabled={removing} style={{ padding: '2px 8px' }}>
+            {removing ? 'Removing…' : 'Remove'}
+          </button>
+        )}
       </div>
 
-      <label>Label</label>
-      <input type="text" value={label} onChange={(e) => setLabel(e.target.value)} placeholder="e.g. a business name" />
+      {canManage && (
+        <>
+          <label>Label</label>
+          <input type="text" value={label} onChange={(e) => setLabel(e.target.value)} placeholder="e.g. a business name" />
 
-      <label>Access Token {number.hasAccessToken && <span className="muted">(current: {number.accessToken})</span>}</label>
-      <input
-        type="password"
-        value={accessToken}
-        onChange={(e) => setAccessToken(e.target.value)}
-        placeholder={number.hasAccessToken ? 'Leave blank to keep existing token' : 'Paste access token'}
-      />
+          <label>Access Token {number.hasAccessToken && <span className="muted">(current: {number.accessToken})</span>}</label>
+          <input
+            type="password"
+            value={accessToken}
+            onChange={(e) => setAccessToken(e.target.value)}
+            placeholder={number.hasAccessToken ? 'Leave blank to keep existing token' : 'Paste access token'}
+          />
 
-      <label style={{ marginTop: 8 }}>WhatsApp Business Account ID</label>
-      <input type="text" value={wabaId} onChange={(e) => setWabaId(e.target.value)} placeholder="e.g. 1546713093368482" />
+          <label style={{ marginTop: 8 }}>WhatsApp Business Account ID</label>
+          <input type="text" value={wabaId} onChange={(e) => setWabaId(e.target.value)} placeholder="e.g. 1546713093368482" />
+        </>
+      )}
+      {!canManage && wabaId && <p className="muted" style={{ margin: '6px 0 0' }}>WABA: {wabaId}</p>}
 
       <div className="button-row">
-        <button onClick={handleSave} disabled={saving}>{saving ? 'Saving…' : 'Save'}</button>
+        {canManage && <button onClick={handleSave} disabled={saving}>{saving ? 'Saving…' : 'Save'}</button>}
         <button className="secondary" onClick={handleTest} disabled={testing}>
           {testing ? 'Testing…' : 'Test Connection'}
         </button>

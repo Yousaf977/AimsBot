@@ -1,9 +1,9 @@
 const express = require('express');
 const crypto = require('crypto');
-const { getConfig } = require('../db');
+const { db, getConfig } = require('../db');
 const { getOfficeByPhoneNumberId } = require('../services/whatsapp');
 const { handleIncomingMessage } = require('../conversation/flowEngine');
-const { updateMessageStatus } = require('../conversation/state');
+const { updateMessageStatus, logMessage } = require('../conversation/state');
 const callsAdmin = require('../services/callsAdmin');
 const { normalizePakistaniPhone } = require('../utils/phone');
 const webhookDedup = require('../services/webhookDedup');
@@ -20,9 +20,11 @@ router.get('/whatsapp', (req, res) => {
   const token = req.query['hub.verify_token'];
   const challenge = req.query['hub.challenge'];
 
+  // getConfig JSON-parses stored values, so an all-digit token comes back as
+  // a number - compare as strings or Meta's verification always fails.
   const expectedToken = getConfig('verify_token');
 
-  if (mode === 'subscribe' && token === expectedToken) {
+  if (mode === 'subscribe' && expectedToken != null && String(token) === String(expectedToken)) {
     return res.status(200).send(challenge);
   }
   return res.sendStatus(403);
@@ -68,7 +70,9 @@ const INTERACTIVE_ID_TO_TEXT = {
   menu_locations: '2',
   menu_timings: '3',
   menu_salary: '4',
-  menu_hr: '5',
+  // Not '5': a tap on an old menu mid-application must still reach HR,
+  // and '5' there would be read as a field answer.
+  menu_hr: 'connect with hr',
   city_faisalabad: 'Faisalabad',
   city_lahore: 'Lahore',
   city_islamabad: 'Islamabad',
@@ -141,6 +145,22 @@ function handleWhatsAppPayload(body) {
         }
       }
 
+      // A message HR typed MANUALLY from the WhatsApp Business app on the
+      // phone (numbers connected in "coexistence" mode - Meta's
+      // smb_message_echoes field). A human has replied, so the bot switches
+      // itself off for that chat, exactly like an inbox reply does.
+      for (const echo of value.message_echoes || []) {
+        if (!echo.to || (echo.id && webhookDedup.alreadyProcessed(`echo:${echo.id}`))) continue;
+        try {
+          const contactId = normalizePakistaniPhone(echo.to);
+          db.prepare('UPDATE conversations SET human_takeover = 1, escalation_pending = 0 WHERE contact_id = ?').run(contactId);
+          const body = echo.text?.body || `[${echo.type || 'message'} sent from the WhatsApp Business app]`;
+          logMessage({ office: office.city, phone: contactId, direction: 'out', message: truncateText(body), waMessageId: echo.id || null });
+        } catch (err) {
+          console.error(`[webhook] Failed to handle message echo (${office.city}):`, err);
+        }
+      }
+
       for (const message of value.messages || []) {
         // The office's own bot on/off toggle (see routes/admin.js POST
         // /offices/:city/bot-enabled) - paused offices are silently ignored,
@@ -174,8 +194,17 @@ function handleWhatsAppPayload(body) {
         }
 
         const from = message.from;
-        const text = truncateText(message.type === 'text' ? message.text?.body : resolveInteractiveText(message));
+        let rawText = null;
+        if (message.type === 'text') rawText = message.text?.body;
+        else if (message.type === 'button') rawText = message.button?.text || message.button?.payload; // template quick-reply
+        else rawText = resolveInteractiveText(message);
+        const text = truncateText(rawText);
         const media = extractWhatsAppMedia(message);
+
+        // A 👍 reaction, sticker, location etc. carries neither text nor a
+        // supported attachment - running it through the flow only produced a
+        // confusing "I couldn't understand" / repeated prompt, so skip it.
+        if (!(text && text.trim()) && !media) continue;
 
         // `office._inboundPhoneNumberId` is only set when this specific
         // message arrived via a SECONDARY number (see services/whatsapp.js
@@ -202,6 +231,8 @@ function handleWhatsAppPayload(body) {
 function extractMetaAttachment(message) {
   const attachment = message.attachments?.[0];
   if (!attachment || !attachment.payload?.url) return null;
+  // Messenger's 👍 "like" and stickers arrive as image attachments - never a CV.
+  if (attachment.payload.sticker_id || message.sticker_id) return null;
   return {
     type: attachment.type === 'image' ? 'image' : 'document',
     url: attachment.payload.url,
@@ -235,6 +266,7 @@ function handleMetaMessagingPayload(body, channel) {
 
       const text = truncateText(event.message.text || null);
       const media = extractMetaAttachment(event.message);
+      if (!(text && text.trim()) && !media) continue;
 
       handleIncomingMessage({ channel, from, text, media }).catch((err) => {
         console.error(`[webhook] Failed to handle ${channel} message from ${from}:`, err);

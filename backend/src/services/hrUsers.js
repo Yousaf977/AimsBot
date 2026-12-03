@@ -1,5 +1,6 @@
 const crypto = require('crypto');
 const { db } = require('../db');
+const credentialCache = require('./credentialCache');
 
 // scrypt is built into Node - no extra dependency needed for real password
 // hashing (vs. the plaintext ADMIN_USERNAME/ADMIN_PASSWORD env pair, which
@@ -45,16 +46,29 @@ function createUser({ username, password, office, createdBy, shareHistory, permi
 }
 
 function verifyCredentials(username, password) {
+  // Skip the (synchronous, CPU-heavy) scrypt for a recently verified login -
+  // see services/credentialCache.js.
+  const cached = credentialCache.get('hr_users', username, password);
+  if (cached) return structuredClone(cached);
   const row = db.prepare('SELECT * FROM hr_users WHERE username = ?').get(username);
   if (!row) return null;
   const { hash } = hashPassword(password, row.salt);
   if (!timingSafeEqualHex(hash, row.password_hash)) return null;
-  return {
+  const user = {
     username: row.username,
     office: row.office,
     historyCutoff: row.history_cutoff,
     permissions: row.permissions !== null ? JSON.parse(row.permissions) : null,
   };
+  credentialCache.set('hr_users', username, password, user);
+  return structuredClone(user);
+}
+
+// Drops any cached login for this row - called BEFORE every mutation, while
+// the row (and so its username) still exists.
+function invalidateCachedLogin(id) {
+  const row = db.prepare('SELECT username FROM hr_users WHERE id = ?').get(id);
+  credentialCache.invalidateUser('hr_users', row ? row.username : null);
 }
 
 function listUsers() {
@@ -80,6 +94,7 @@ function getUserById(id) {
 // without recreating it. `permissions: null` resets it back to unrestricted
 // (full access), matching a brand-new account's default.
 function updatePermissions(id, permissions) {
+  invalidateCachedLogin(id);
   db.prepare('UPDATE hr_users SET permissions = ? WHERE id = ?').run(
     Array.isArray(permissions) ? JSON.stringify(permissions) : null,
     id
@@ -87,10 +102,12 @@ function updatePermissions(id, permissions) {
 }
 
 function deleteUser(id) {
+  invalidateCachedLogin(id);
   db.prepare('DELETE FROM hr_users WHERE id = ?').run(id);
 }
 
 function resetPassword(id, password) {
+  invalidateCachedLogin(id);
   const { hash, salt } = hashPassword(password);
   db.prepare('UPDATE hr_users SET password_hash = ?, salt = ? WHERE id = ?').run(hash, salt, id);
 }

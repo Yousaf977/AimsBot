@@ -123,6 +123,7 @@ export default function InterviewEvaluationForm({ session }) {
   const [city, setCity] = useState('');
   const [interviewerSelf, setInterviewerSelf] = useState(() => localStorage.getItem(INTERVIEWER_SELF_KEY) || '');
   const [customInterviewerName, setCustomInterviewerName] = useState('');
+  const [customNameDraft, setCustomNameDraft] = useState('');
   const [isCustomMode, setIsCustomMode] = useState(false);
 
   // Determine which office's interviewers to show
@@ -199,11 +200,16 @@ export default function InterviewEvaluationForm({ session }) {
       setSlot(null);
       return;
     }
+    let cancelled = false;
+    // Clear the previous candidate's data so Save can't write it to this one.
+    setDetail(null);
+    setSlot(null);
     setLoadingDetail(true);
     setError(null);
     setSavedMsg(null);
     apiFetch(`/admin/interview-evaluations/${selectedId}`)
       .then((detailData) => {
+        if (cancelled) return; // stale response for a previous candidate/name
         setDetail(detailData);
         const e = detailData.evaluation || {};
         const firstAvailable = !e.firstInterviewer || e.firstInterviewer === finalInterviewerName;
@@ -219,8 +225,11 @@ export default function InterviewEvaluationForm({ session }) {
         if (defaultSlot) chooseSlot(defaultSlot, e);
         else setSlot(null); // both slots belong to two OTHER interviewers
       })
-      .catch((err) => setError(err.message))
-      .finally(() => setLoadingDetail(false));
+      .catch((err) => !cancelled && setError(err.message))
+      .finally(() => !cancelled && setLoadingDetail(false));
+    return () => {
+      cancelled = true;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedId, finalInterviewerName]);
 
@@ -333,18 +342,22 @@ export default function InterviewEvaluationForm({ session }) {
               <input
                 type="text"
                 placeholder="Enter your name"
-                value={customInterviewerName}
-                onChange={(e) => setCustomInterviewerName(e.target.value)}
+                value={customNameDraft}
+                onChange={(e) => setCustomNameDraft(e.target.value)}
+                // Commit on blur/Enter only - each keystroke would refetch and reset the form.
+                onBlur={() => setCustomInterviewerName(customNameDraft.trim())}
+                onKeyDown={(e) => e.key === 'Enter' && setCustomInterviewerName(customNameDraft.trim())}
                 autoFocus
                 style={{ padding: '6px 10px', borderRadius: 4, border: '1px solid var(--border)' }}
               />
-              <button onClick={() => { setCustomInterviewerName(''); setIsCustomMode(false); setInterviewerSelf(''); }} style={{ padding: '6px 10px' }}>Back</button>
+              <button onClick={() => { setCustomInterviewerName(''); setCustomNameDraft(''); setIsCustomMode(false); setInterviewerSelf(''); }} style={{ padding: '6px 10px' }}>Back</button>
             </div>
           ) : (
             <select value={interviewerSelf} onChange={(e) => {
               if (e.target.value === 'custom') {
                 setIsCustomMode(true);
                 setCustomInterviewerName('');
+                setCustomNameDraft('');
               } else {
                 setInterviewerSelf(e.target.value);
                 setIsCustomMode(false);

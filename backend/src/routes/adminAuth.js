@@ -5,13 +5,19 @@ const adminUsers = require('../services/adminUsers');
 // endpoint is reachable from the public internet (the same ngrok tunnel that
 // exposes the webhook also exposes the whole /api/admin surface) - without
 // this, a script could try passwords as fast as the network allows. Tracks
-// failed attempts per source IP in a bounded in-memory map (fine for a
-// single-process deployment like this one - not meant to survive a restart
-// or scale across multiple instances). A successful login clears the count.
+// failed attempts per (source IP, username) in a bounded in-memory map (fine
+// for a single-process deployment like this one - not meant to survive a
+// restart or scale across multiple instances). A successful login clears the
+// count. Keyed by username too so one HR user's typos can never lock out the
+// rest of an office sharing the same NAT/proxy IP.
 const MAX_FAILURES = 10;
 const WINDOW_MS = 15 * 60 * 1000;
 const MAX_TRACKED_IPS = 5000;
-const failuresByIp = new Map(); // ip -> { count, firstFailureAt }
+const failuresByIp = new Map(); // `${ip}|${username}` -> { count, firstFailureAt }
+
+function lockoutKey(ip, username) {
+  return `${ip}|${username}`;
+}
 
 function isLockedOut(ip) {
   const entry = failuresByIp.get(ip);
@@ -48,10 +54,6 @@ function clearFailures(ip) {
 // services/adminUsers.js). Each attaches whatever downstream routes need to
 // req.adminRole / req.adminOffice(s) / req.adminPermissions / req.adminCanReply.
 function adminAuth(req, res, next) {
-  if (isLockedOut(req.ip)) {
-    return res.status(429).json({ error: 'Too many failed login attempts. Try again later.' });
-  }
-
   const adminUser = process.env.ADMIN_USERNAME || 'admin';
   const adminPass = process.env.ADMIN_PASSWORD || 'change-this-password';
 
@@ -59,10 +61,19 @@ function adminAuth(req, res, next) {
   const [scheme, encoded] = header.split(' ');
 
   if (scheme === 'Basic' && encoded) {
-    const [reqUser, reqPass] = Buffer.from(encoded, 'base64').toString('utf8').split(':');
+    // Split on the FIRST ':' only - a password may itself contain ':'.
+    const decoded = Buffer.from(encoded, 'base64').toString('utf8');
+    const sep = decoded.indexOf(':');
+    const reqUser = sep === -1 ? decoded : decoded.slice(0, sep);
+    const reqPass = sep === -1 ? '' : decoded.slice(sep + 1);
+    const failureKey = lockoutKey(req.ip, reqUser);
+
+    if (isLockedOut(failureKey)) {
+      return res.status(429).json({ error: 'Too many failed login attempts. Try again later.' });
+    }
 
     if (reqUser === adminUser && reqPass === adminPass) {
-      clearFailures(req.ip);
+      clearFailures(failureKey);
       req.adminRole = 'admin';
       req.adminOffice = null;
       return next();
@@ -70,7 +81,7 @@ function adminAuth(req, res, next) {
 
     const hrUser = hrUsers.verifyCredentials(reqUser, reqPass);
     if (hrUser) {
-      clearFailures(req.ip);
+      clearFailures(failureKey);
       req.adminRole = 'office';
       req.adminOffice = hrUser.office;
       req.adminUsername = hrUser.username;
@@ -84,7 +95,7 @@ function adminAuth(req, res, next) {
 
     const restrictedAdmin = adminUsers.verifyCredentials(reqUser, reqPass);
     if (restrictedAdmin) {
-      clearFailures(req.ip);
+      clearFailures(failureKey);
       req.adminRole = 'restricted_admin';
       req.adminPermissions = restrictedAdmin.permissions;
       req.adminOffices = restrictedAdmin.offices;
@@ -94,9 +105,13 @@ function adminAuth(req, res, next) {
       req.adminUsername = restrictedAdmin.username;
       return next();
     }
+
+    // Only a real (wrong) credential attempt counts - a request with no
+    // Authorization header at all (e.g. a tab still polling after logout)
+    // is not a guess and must not feed the lockout.
+    recordFailure(failureKey);
   }
 
-  recordFailure(req.ip);
   res.set('WWW-Authenticate', 'Basic realm="Aims Bot Admin"');
   return res.status(401).json({ error: 'Authentication required.' });
 }
@@ -130,12 +145,20 @@ function requireAdmin(req, res, next) {
 // Tardy Sync Agents settings page, gated on 'tardySync' - see App.jsx) -
 // a restricted_admin granted only the narrower one must not get a 403 on
 // data the broader one has always been allowed to read.
+// Admin Settings sections (see frontend App.jsx ADMIN_SETTINGS_KEYS) - never
+// HR-facing, so an unrestricted (null-permissions) HR login must not pass
+// requireSection for them just because it's "unrestricted".
+const ADMIN_ONLY_SECTIONS = ['meta', 'social', 'webhook', 'google', 'company', 'templates', 'learning', 'hr', 'tardySync', 'teamsSync'];
+
 function requireSection(section) {
   const sections = Array.isArray(section) ? section : [section];
   return (req, res, next) => {
     if (req.adminRole === 'admin') return next();
     if (req.adminRole === 'office') {
-      if (req.adminPermissions === null || req.adminPermissions === undefined) return next();
+      if (req.adminPermissions === null || req.adminPermissions === undefined) {
+        if (sections.some((s) => !ADMIN_ONLY_SECTIONS.includes(s))) return next();
+        return res.status(403).json({ error: 'You do not have access to this section.' });
+      }
       if (sections.some((s) => req.adminPermissions.includes(s))) return next();
       return res.status(403).json({ error: 'You do not have access to this section.' });
     }

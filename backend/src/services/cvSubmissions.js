@@ -257,7 +257,15 @@ function updateSubmission(id, patch) {
   const params = [];
   for (const [field, rawValue] of Object.entries(patch || {})) {
     if (!(field in EDITABLE_FIELDS)) continue;
-    const value = rawValue === '' || rawValue == null ? null : String(rawValue);
+    let value = rawValue === '' || rawValue == null ? null : String(rawValue).trim() || null;
+    // Office scoping matches city names exactly, so a typo like "lahore " or
+    // a blank city used to hide the candidate from every office's view.
+    if (field === 'city') {
+      const offices = db.prepare('SELECT city FROM offices').all().map((r) => r.city);
+      const match = value && offices.find((c) => c.toLowerCase() === value.toLowerCase());
+      if (!match) throw new Error(`city must be one of: ${offices.join(', ')}.`);
+      value = match;
+    }
     const options = EDITABLE_FIELDS[field];
     if (value !== null && options && !options.includes(value)) {
       throw new Error(`${field} must be one of: ${options.join(', ')}.`);

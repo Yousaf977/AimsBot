@@ -51,16 +51,34 @@ const loginLimiter = rateLimit({
   },
 });
 
-// Rate limiting for API calls (moderate, per IP)
+// Basic Auth username (if any) - lets the API limiter count each dashboard
+// login separately, so a whole office behind one NAT/proxy IP doesn't share
+// a single 500/min budget (one HR user's polling alone is ~120/min).
+function basicAuthUsername(req) {
+  const [scheme, encoded] = (req.headers.authorization || '').split(' ');
+  if (scheme !== 'Basic' || !encoded) return null;
+  const decoded = Buffer.from(encoded, 'base64').toString('utf8');
+  const sep = decoded.indexOf(':');
+  return sep === -1 ? decoded : decoded.slice(0, sep);
+}
+
+// Rate limiting for API calls (moderate, per IP + login)
 const apiLimiter = rateLimit({
   windowMs: 60 * 1000, // 1 minute
-  max: 500, // 500 requests per minute per IP
+  max: 500, // 500 requests per minute per IP (per login, when authenticated)
   message: 'Too many requests, please try again later',
   standardHeaders: true,
   legacyHeaders: false,
+  keyGenerator: (req) => {
+    const user = basicAuthUsername(req);
+    return user ? `${req.ip}|${user}` : req.ip;
+  },
   skip: (req) => {
-    // Skip rate limiting for health checks
-    return req.path === '/api/health';
+    // req.path is relative to the '/api/' mount, so match on originalUrl.
+    // Health checks and Meta's webhook are never throttled - Meta's
+    // deliveries are signature-verified, and a 429 there drops bot replies.
+    const url = req.originalUrl || '';
+    return url === '/api/health' || url.startsWith('/api/health?') || url === '/api/webhook' || url.startsWith('/api/webhook/') || url.startsWith('/api/webhook?');
   },
 });
 

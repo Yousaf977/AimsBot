@@ -80,7 +80,10 @@ function StatTile({ icon, label, value, sub }) {
 // since /admin/offices is admin-only and this uses the safe /my-office
 // summary instead (server-enforced regardless of what this component asks
 // for - see routes/admin.js resolveOfficeFor / requireAdmin).
-function OfficeDashboard({ office }) {
+function OfficeDashboard({ office, permissions }) {
+  // Same rule as App.jsx hrCanAccess: null/undefined = unrestricted HR account.
+  // /admin/leads requires the 'leads' or 'outcomeTracker' section.
+  const canViewLeads = permissions == null || permissions.includes('leads') || permissions.includes('outcomeTracker');
   const [summary, setSummary] = useState(null);
   const [leads, setLeads] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -92,11 +95,15 @@ function OfficeDashboard({ office }) {
   useEffect(() => {
     let cancelled = false;
     function load(isFirstLoad) {
-      Promise.all([apiFetch('/admin/my-office'), apiFetch('/admin/leads')])
+      Promise.all([
+        apiFetch('/admin/my-office').catch(() => null),
+        canViewLeads ? apiFetch('/admin/leads').catch(() => null) : Promise.resolve({ leads: [] }),
+      ])
         .then(([summaryRes, leadsRes]) => {
           if (cancelled) return;
-          setSummary(summaryRes);
-          setLeads(leadsRes.leads);
+          // Keep the last good value if one of the two calls failed.
+          if (summaryRes) setSummary(summaryRes);
+          if (leadsRes) setLeads(leadsRes.leads || []);
         })
         .finally(() => !cancelled && isFirstLoad && setLoading(false));
     }
@@ -217,7 +224,7 @@ export default function DashboardOverview({ session, onNavigate }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  if (!isMultiOffice) return <OfficeDashboard office={session.office} />;
+  if (!isMultiOffice) return <OfficeDashboard office={session.office} permissions={session.permissions} />;
 
   if (loading) return <div className="card">Loading dashboard…</div>;
 

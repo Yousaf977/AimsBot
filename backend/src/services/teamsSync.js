@@ -301,6 +301,13 @@ function resolveReview(id, { employeeId, employeeName, workDate, classification 
   db.prepare(`UPDATE teams_pending_reviews SET status = 'resolved', resolved_at = ? WHERE id = ?`).run(Date.now(), id);
 }
 
+// Lets the admin routes check the caller may act on this review's office
+// before resolving/dismissing it. null = no such review.
+function getReviewOffice(id) {
+  const row = db.prepare('SELECT office FROM teams_pending_reviews WHERE id = ?').get(id);
+  return row ? row.office : null;
+}
+
 function dismissReview(id) {
   db.prepare(`UPDATE teams_pending_reviews SET status = 'dismissed', resolved_at = ? WHERE id = ?`).run(Date.now(), id);
 }
@@ -317,4 +324,5 @@ module.exports = {
   listPendingReviews,
   resolveReview,
   dismissReview,
+  getReviewOffice,
 };

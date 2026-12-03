@@ -36,17 +36,40 @@ const VALID_OUTCOMES = Object.keys(OUTCOME_LABELS);
 
 // Matches any current outcome label, bracketed - built from OUTCOME_LABELS
 // itself so adding a new outcome above never requires remembering to update
-// this regex too.
-const OUTCOME_TAG_RE = new RegExp(`\\s*\\[(${Object.values(OUTCOME_LABELS).join('|')})\\]\\s*`, 'g');
+// this regex too. Also matches an older comma-joined multi-label tag
+// ("[1st time Called, Busy]") so those get replaced too.
+const OUTCOME_LABEL_ALT = `(?:${Object.values(OUTCOME_LABELS).join('|')})`;
+const OUTCOME_TAG_RE = new RegExp(`\\s*\\[${OUTCOME_LABEL_ALT}(?:, ${OUTCOME_LABEL_ALT})*\\]\\s*`, 'g');
 
 // Bracketed so it's reliably identifiable and replaceable inside the Notes
 // column on re-toggle (e.g. HR picks Not Responding, then later reaches them
 // and picks Graduated) without wiping out or duplicating any other free-text
 // note already in that cell (e.g. "Candidate could not provide an email.").
+// `outcomeLabel` may be one label or an array of labels (one tag each).
 function composeNotesWithOutcome(existingNotes, outcomeLabel) {
   const stripped = (existingNotes || '').replace(OUTCOME_TAG_RE, ' ').trim();
-  if (!outcomeLabel) return stripped;
-  return stripped ? `${stripped} [${outcomeLabel}]` : `[${outcomeLabel}]`;
+  const labels = (Array.isArray(outcomeLabel) ? outcomeLabel : [outcomeLabel]).filter(Boolean);
+  if (!labels.length) return stripped;
+  const tags = labels.map((l) => `[${l}]`).join(' ');
+  return stripped ? `${stripped} ${tags}` : tags;
+}
+
+// interview_outcome is stored as a JSON array of codes (multi-select); older
+// rows may hold a bare code. Always returns an array of valid codes.
+function parseOutcomes(stored) {
+  if (!stored) return [];
+  let codes;
+  try {
+    const parsed = JSON.parse(stored);
+    codes = Array.isArray(parsed) ? parsed : [parsed];
+  } catch {
+    codes = [stored];
+  }
+  return codes.filter((o) => VALID_OUTCOMES.includes(o));
+}
+
+function outcomeLabelsFor(stored) {
+  return parseOutcomes(stored).map((o) => OUTCOME_LABELS[o] || o);
 }
 
 // Local cache of every lead, mirrored alongside the Google Sheet write on
@@ -252,7 +275,7 @@ async function updateInterviewDate(phone, livingCity, interviewDateMs) {
       jobAppliedFor: lead.job_applied_for,
       sourceOffice: lead.source_office,
       channel: lead.channel,
-      notes: composeNotesWithOutcome(lead.notes, OUTCOME_LABELS[lead.interview_outcome] || null),
+      notes: composeNotesWithOutcome(lead.notes, outcomeLabelsFor(lead.interview_outcome)),
       interviewDate: interviewDateMs,
     });
   } catch (err) {
@@ -264,14 +287,14 @@ async function updateInterviewDate(phone, livingCity, interviewDateMs) {
 // interview scheduled on the SAME CALENDAR DAY as `dateMs` (local server
 // time, matching countInterviewsOnDate's day-boundary logic below), scoped
 // by city the same way listInterviews already is.
-function listInterviewsOnDate({ city, dateMs }) {
+function listInterviewsOnDate({ city, dateMs, createdAfter }) {
   const { clause: cityClause, params: cityParams, empty } = buildCityClause(city);
   if (empty) return [];
   const dayStart = new Date(dateMs);
   dayStart.setHours(0, 0, 0, 0);
   const dayEnd = dayStart.getTime() + 24 * 60 * 60 * 1000;
-  const clauses = ['interview_date >= ?', 'interview_date < ?', cityClause].filter(Boolean);
-  const params = [dayStart.getTime(), dayEnd, ...cityParams];
+  const clauses = ['interview_date >= ?', 'interview_date < ?', cityClause, createdAfter ? 'created_at >= ?' : null].filter(Boolean);
+  const params = [dayStart.getTime(), dayEnd, ...cityParams, ...(createdAfter ? [createdAfter] : [])];
   return db.prepare(`SELECT * FROM leads WHERE ${clauses.join(' AND ')} ORDER BY interview_date ASC`).all(...params);
 }
 
@@ -320,36 +343,49 @@ function setHrRemark(id, remark) {
 
 async function setInterviewOutcome(id, outcomes) {
   // Handle both legacy single outcome and new array of outcomes
-  let normalized = null;
+  let valid = [];
   if (outcomes) {
     if (Array.isArray(outcomes)) {
-      // Validate all outcomes and store as JSON array
-      const valid = outcomes.filter((o) => VALID_OUTCOMES.includes(o));
-      normalized = valid.length > 0 ? JSON.stringify(valid) : null;
+      valid = [...new Set(outcomes.filter((o) => VALID_OUTCOMES.includes(o)))];
     } else if (typeof outcomes === 'string' && VALID_OUTCOMES.includes(outcomes)) {
       // Legacy single outcome - store as JSON array with one element
-      normalized = JSON.stringify([outcomes]);
+      valid = [outcomes];
     }
   }
 
-  const lead = db.prepare('SELECT * FROM leads WHERE id = ?').get(id);
+  const lead = db.prepare('SELECT id FROM leads WHERE id = ?').get(id);
   if (!lead) throw new Error('Lead not found.');
 
-  db.prepare('UPDATE leads SET interview_outcome = ?, updated_at = ? WHERE id = ?').run(normalized, Date.now(), id);
+  db.prepare('UPDATE leads SET interview_outcome = ?, updated_at = ? WHERE id = ?').run(valid.length ? JSON.stringify(valid) : null, Date.now(), id);
+  await syncOutcomeToSheet(id);
+  return valid;
+}
 
+// Multi-user-safe edit: merges `add`/`remove` codes into whatever is stored
+// RIGHT NOW (synchronous read-modify-write, no await in between), so two HR
+// users adding different outcomes at once both keep theirs - unlike
+// setInterviewOutcome's whole-array overwrite. Removals apply first, so a
+// code in both lists ends up present. Returns the resulting array.
+async function mergeInterviewOutcome(id, { add = [], remove = [] } = {}) {
+  const lead = db.prepare('SELECT interview_outcome FROM leads WHERE id = ?').get(id);
+  if (!lead) throw new Error('Lead not found.');
+  const next = parseOutcomes(lead.interview_outcome).filter((o) => !remove.includes(o));
+  for (const o of add) {
+    if (VALID_OUTCOMES.includes(o) && !next.includes(o)) next.push(o);
+  }
+  db.prepare('UPDATE leads SET interview_outcome = ?, updated_at = ? WHERE id = ?').run(next.length ? JSON.stringify(next) : null, Date.now(), id);
+  await syncOutcomeToSheet(id);
+  return next;
+}
+
+// Re-reads the lead so the Sheet always gets the latest DB state (Sheet
+// writes are queued per city in call order - see googleSheets.withCityLock),
+// then best-effort re-syncs the WHOLE row with one [label] tag per outcome
+// folded into Notes. Logs but never throws on a Sheets hiccup.
+async function syncOutcomeToSheet(id) {
+  const lead = db.prepare('SELECT * FROM leads WHERE id = ?').get(id);
+  if (!lead) return;
   try {
-    // Format outcomes for Notes column: comma-separated labels
-    let outcomeNotes = null;
-    if (normalized) {
-      try {
-        const outcomesArray = JSON.parse(normalized);
-        const labels = outcomesArray.map((o) => OUTCOME_LABELS[o] || o);
-        outcomeNotes = labels.join(', ');
-      } catch {
-        outcomeNotes = null;
-      }
-    }
-
     const result = await googleSheets.upsertLeadRow(lead.living_city, {
       dateTime: formatSheetDateTime(new Date(lead.created_at)),
       name: lead.name,
@@ -360,7 +396,7 @@ async function setInterviewOutcome(id, outcomes) {
       jobAppliedFor: lead.job_applied_for,
       sourceOffice: lead.source_office,
       channel: lead.channel,
-      notes: composeNotesWithOutcome(lead.notes, outcomeNotes),
+      notes: composeNotesWithOutcome(lead.notes, outcomeLabelsFor(lead.interview_outcome)),
       interviewDate: lead.interview_date,
     });
     if (result?.rowNumber) {
@@ -428,4 +464,6 @@ module.exports = {
   deleteLeadsByPhone,
   VALID_OUTCOMES,
   OUTCOME_LABELS,
+  mergeInterviewOutcome,
+  parseOutcomes,
 };

@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { apiFetch, apiDownload, saveBlob } from '../api.js';
 import Icon from './Icon.jsx';
 import { formatDateTime as formatDate } from '../timeFormat.js';
-import { OUTCOME_OPTIONS } from '../outcomeOptions.js';
+import { OUTCOME_OPTIONS, parseOutcomes, serializeOutcomes, applyOutcomeChange, invertOutcomeChange, patchOutcome } from '../outcomeOptions.js';
 
 const CITIES = ['Faisalabad', 'Lahore', 'Islamabad'];
 
@@ -45,6 +45,8 @@ export default function LeadsViewer({ session }) {
   const tableScrollRef = useRef(null);
   const syncingScroll = useRef(false);
   const [tableScrollWidth, setTableScrollWidth] = useState(1400);
+  const outcomeWriteSeq = useRef(0);
+  const pendingOutcomeWrites = useRef(0);
 
   function handleTopScroll() {
     if (syncingScroll.current || !topScrollRef.current || !tableScrollRef.current) return;
@@ -94,9 +96,12 @@ export default function LeadsViewer({ session }) {
       // this query - the server ignores/overrides it for them - so there's no
       // real filter to send in that case, only the dropdown (admin/restricted_admin) matters.
       const query = hasOfficeChoice && city ? `?city=${encodeURIComponent(city)}` : '';
+      const seqAtStart = outcomeWriteSeq.current;
       apiFetch(`/admin/leads${query}`)
         .then((data) => {
           if (cancelled) return;
+          // Skip polls that raced a local outcome write (would revert it).
+          if (!isFirstLoad && (pendingOutcomeWrites.current > 0 || seqAtStart !== outcomeWriteSeq.current)) return;
           setLeads(data.leads);
           setError(null);
         })
@@ -111,13 +116,21 @@ export default function LeadsViewer({ session }) {
     };
   }, [city]);
 
-  async function setOutcome(lead, outcomes) {
+  // change = {add:[x]} or {remove:[x]}; applied optimistically from latest state.
+  async function setOutcome(lead, change) {
+    const update = (fn) => setLeads((prev) => prev.map((l) => (l.id === lead.id ? { ...l, interview_outcome: fn(l.interview_outcome) } : l)));
+    outcomeWriteSeq.current++;
+    pendingOutcomeWrites.current++;
+    update((raw) => applyOutcomeChange(raw, change));
     try {
-      await apiFetch(`/admin/leads/${lead.id}/interview-outcome`, { method: 'PATCH', body: JSON.stringify({ outcomes: outcomes || null }) });
-      const storedOutcomes = outcomes ? JSON.stringify(outcomes) : null;
-      setLeads((prev) => prev.map((l) => (l.id === lead.id ? { ...l, interview_outcome: storedOutcomes } : l)));
+      const outcomes = await patchOutcome(apiFetch, lead.id, change);
+      if (outcomes && pendingOutcomeWrites.current === 1) update(() => serializeOutcomes(outcomes));
     } catch (err) {
+      update((raw) => applyOutcomeChange(raw, invertOutcomeChange(change)));
       setError(err.message);
+    } finally {
+      pendingOutcomeWrites.current--;
+      outcomeWriteSeq.current++;
     }
   }
 
@@ -309,16 +322,7 @@ export default function LeadsViewer({ session }) {
                   </td>
                   <td>
                     {(() => {
-                      let parseOutcomes = [];
-                      if (lead.interview_outcome) {
-                        try {
-                          parseOutcomes = JSON.parse(lead.interview_outcome);
-                          if (!Array.isArray(parseOutcomes)) parseOutcomes = [lead.interview_outcome];
-                        } catch {
-                          parseOutcomes = [lead.interview_outcome];
-                        }
-                      }
-                      const outcomes = parseOutcomes;
+                      const outcomes = parseOutcomes(lead.interview_outcome);
                       return (
                         <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap', alignItems: 'center', minWidth: 200 }}>
                           {/* Selected outcomes badges */}
@@ -328,10 +332,7 @@ export default function LeadsViewer({ session }) {
                               <div key={outcomeVal} style={{ display: 'flex', alignItems: 'center', gap: 2, background: 'var(--accent-soft)', padding: '2px 4px', borderRadius: 2, fontSize: 11 }}>
                                 <span>{outcomeLabel}</span>
                                 <button
-                                  onClick={() => {
-                                    const next = outcomes.filter((o) => o !== outcomeVal);
-                                    setOutcome(lead, next.length > 0 ? next : null);
-                                  }}
+                                  onClick={() => setOutcome(lead, { remove: [outcomeVal] })}
                                   style={{ background: 'none', border: 'none', cursor: 'pointer', color: '#888', padding: 0, fontSize: 10 }}
                                 >
                                   ✕
@@ -345,7 +346,7 @@ export default function LeadsViewer({ session }) {
                             onChange={(e) => {
                               const val = e.target.value;
                               if (val && !outcomes.includes(val)) {
-                                setOutcome(lead, [...outcomes, val]);
+                                setOutcome(lead, { add: [val] });
                               }
                               e.target.value = '';
                             }}

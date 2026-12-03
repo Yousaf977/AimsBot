@@ -2,7 +2,9 @@ import { useState } from 'react';
 import { apiFetch } from '../api.js';
 import SecondaryNumberRow from './SecondaryNumberRow.jsx';
 
-export default function OfficeCard({ office, onChanged }) {
+// canManageNumbers: adding/editing/removing secondary numbers is root-admin
+// only server-side (requireAdmin), so restricted admins don't see those controls.
+export default function OfficeCard({ office, onChanged, canManageNumbers = false }) {
   const [phoneNumberId, setPhoneNumberId] = useState(office.phoneNumberId || '');
   const [accessToken, setAccessToken] = useState('');
   const [wabaId, setWabaId] = useState(office.wabaId || '');
@@ -250,9 +252,10 @@ export default function OfficeCard({ office, onChanged }) {
       </label>
 
       {(office.secondaryNumbers || []).map((n) => (
-        <SecondaryNumberRow key={n.phoneNumberId} city={office.city} number={n} onChanged={onChanged} />
+        <SecondaryNumberRow key={n.phoneNumberId} city={office.city} number={n} onChanged={onChanged} canManage={canManageNumbers} />
       ))}
 
+      {canManageNumbers && (
       <div className="card" style={{ background: 'var(--card-bg-alt, #f7f8fa)', marginTop: 10 }}>
         <strong>+ Connect a New Number</strong>
         <label style={{ marginTop: 8 }}>Phone Number ID</label>
@@ -281,6 +284,7 @@ export default function OfficeCard({ office, onChanged }) {
           <p className={`status-line ${addSecondaryMsg.ok ? 'success' : 'error'}`}>{addSecondaryMsg.text}</p>
         )}
       </div>
+      )}
     </div>
   );
 }

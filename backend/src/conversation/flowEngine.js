@@ -1,4 +1,5 @@
 const { STAGES, loadOrCreate, save, logMessage } = require('./state');
+const { db } = require('../db');
 const messages = require('./messages');
 const { normalizePakistaniPhone, isValidPakistaniPhone } = require('../utils/phone');
 const { containsProfanity } = require('../utils/profanity');
@@ -12,7 +13,7 @@ const {
 } = require('../utils/dates');
 const llm = require('../services/llm');
 const { getKnowledge } = require('../services/companyInfo');
-const { roleTerms } = require('../knowledge/companyKnowledge');
+const { isRoleOpenAt, openRolesAt } = require('../knowledge/companyKnowledge');
 const whatsapp = require('../services/whatsapp');
 const metaMessaging = require('../services/metaMessaging');
 const googleDrive = require('../services/googleDrive');
@@ -58,6 +59,16 @@ const RESCHEDULE_RE = /\b(reschedule|postpone|not available|can'?t (make|come)|c
 // comments, kept in sync in wording.
 const APPLY_INTENT_RE = /\b(apply|applying|vacancy|vacancies|hiring|hire me|job|jobs|interested|how (can|do) i join|walk-?in)\b/i;
 
+// A real bug found live: "I want to know minimum age to apply" matched
+// APPLY_INTENT_RE (it contains "apply") and was treated as a request to
+// apply - so the candidate got their interview reminder instead of an
+// answer. A message that asks ABOUT something (age, requirements, salary,
+// timings...) is a question first: it is answered from the knowledge base
+// (or forwarded to HR) and only falls into the apply flow if it is a plain
+// "how do I apply" with no other topic.
+const INFO_TOPIC_RE =
+  /\b(want to know|wanna know|tell me (about|the)|minimum|maximum|age|age limit|requirements?|criteria|eligib\w*|qualifications?|education|degree|matric|intermediate|graduat\w*|experience|documents?|salary|pay|timings?|shift|hours|female|girls?|fresher|student|part[- ]?time|remote|work from home|transport|pick ?(and|&) ?drop|training|probation|bond|uniform|dress)\b/i;
+
 // Distinguishes an actual question/knowledge request from a mistyped field
 // value (e.g. a garbled phone number at APPLY_PHONE) - used both to decide
 // whether to interrupt APPLY_NAME for a free-form answer, and to keep the
@@ -84,6 +95,34 @@ const DECLINE_APPLY_RE =
 // to teach the bot, it's an emotional state to acknowledge.
 const FRUSTRATION_RE =
   /\b(no\s*one\s*(is\s*)?(reply|replying|responds|responding)|not\s*(reply|replying|responding)|nobody\s*(reply|replies|responds)|ignored|ignoring\s*me|been\s*waiting\s*(for\s*)?(days|hours|so\s*long|too\s*long)|unprofessional|worst\s*service|useless|waste\s*of\s*time|frustrat|disappointed|complain(t)?|kharab\s*service|bekar|faltu)\b/i;
+
+// A WhatsApp candidate asking for a person in their own words ("connect me
+// with HR", "talk to a human", "HR se baat karni hai") - same as picking
+// "Connect with HR" from the menu.
+const HR_REQUEST_RE =
+  /(^\s*(hr|human|agent)\s*[.!?]*$)|\b(connect(ed)? (me )?(with|to) (hr|a human|someone|a person|an agent)|contact (with )?hr|talk (to|with) (hr|a human|someone|a person|an agent|a representative|real person)|speak (to|with) (hr|a human|someone|a person|an agent)|real person|human agent|hr (se|say|sy) baat|insaan (se|say|sy) baat|bande (se|say|sy) baat|hr ko (bulao|connect))\b/i;
+
+// "My name is Ali Khan" / "mera naam Ali Khan hai" / "I am Ali" - the
+// wrapper words are not part of the name (a real bug: chats showed "My name
+// is Angelica" as the candidate's name).
+function cleanName(text) {
+  let t = (text || '').trim().replace(/[.!]+$/, '');
+  t = t.replace(/^(hi|hello|salam|assalam ?o ?alaikum|aoa)[,!.\s]+/i, '');
+  t = t.replace(/^(my (full )?name('s| is)?|name\s*(is|:)|i am|i'm|im|this is|it'?s|mera (pura |poora )?(naam|name)|mera nam)\s*[:\-]?\s*/i, '');
+  t = t.replace(/\s+(hai|hy|he|ha|hain|h)$/i, '');
+  return t.trim();
+}
+
+// Hands a WhatsApp chat to HR: flagged + unread in the inbox, and the bot
+// goes silent in it for good (human_takeover) until HR turns the bot back
+// on from the Conversations inbox. The ack is the only message the bot sends.
+function handoffToHr(conversation) {
+  conversation.human_takeover = 1;
+  conversation.escalation_pending = 1;
+  conversation.unread = 1;
+  conversation.data.hrHandoffAt = Date.now();
+  return messages.contactHrAck(conversation.office);
+}
 
 // A candidate explaining they genuinely can't provide something right now
 // (no email, lost their CV, no internet, etc.) rather than just mistyping it
@@ -209,8 +248,73 @@ function tryResultQuestion(text, knowledge, conversation) {
 // and falls through to the generic "couldn't understand" fallback instead of
 // resolving to that office. Mid-application (pendingStage set), we deliberately
 // do NOT touch the stage so the interrupted apply flow resumes correctly.
-async function tryFreeForm(text, knowledge, pendingStage, conversation) {
+// "When is my interview?" / "mera interview kab hai" - answered straight
+// from this candidate's own booking, never guessed by the AI (a real bug:
+// it told an already-scheduled candidate to "share a convenient date").
+const MY_INTERVIEW_RE =
+  /\b(my interview|mera interview|meri interview|interview (kab|kb|kis din|ki date|date|time|timing)|when (is|was) (my|the) interview|interview kahan)\b/i;
+
+function candidateLead(conversation) {
+  if (!conversation) return null;
+  const city = conversation.completed_city || conversation.data?.livingCity;
+  const phone = resolveCandidatePhone(conversation);
+  if (!city || !phone) return null;
+  return leadsService.findLeadByPhoneAndCity(phone, city) || null;
+}
+
+function tryMyInterviewQuestion(text, knowledge, conversation) {
+  if (!MY_INTERVIEW_RE.test(text || '')) return null;
+  const lead = candidateLead(conversation);
+  if (!lead?.interview_date) return null; // no booking - let the normal flow handle it
+  const city = lead.living_city;
+  const vars = messages.candidateVars({
+    knowledge,
+    city,
+    role: lead.job_applied_for,
+    name: lead.name,
+    dateStr: formatInterviewDate(new Date(lead.interview_date)),
+  });
+  const passed = lead.interview_date < startOfToday();
+  if (passed) return messages.pastInterviewOnFile(lead.name, vars.date, vars.callNumber);
+  return `Your Walk-in Interview is scheduled for *${vars.date}*, between ${vars.interviewWindow}, at our ${city} office.
+
+Address: ${vars.address}${vars.locationLine}
+HR Contact Number: ${vars.callNumber}
+
+If you need to reschedule, just tell us your preferred day.`;
+}
+
+// What the AI answerer is told about THIS candidate and the last few
+// messages, so follow-ups ("aur Lahore me?") and questions about their own
+// application are understood instead of answered as if out of nowhere.
+function buildAnswerContext(conversation) {
+  if (!conversation?.contact_id) return null;
+  const data = conversation.data || {};
+  const lead = candidateLead(conversation);
+  const parts = [];
+  if (data.name || lead?.name) parts.push(`Name: ${data.name || lead.name}`);
+  if (data.jobTitle || lead?.job_applied_for) parts.push(`Position: ${data.jobTitle || lead.job_applied_for}`);
+  if (data.livingCity || lead?.living_city) parts.push(`City / office: ${data.livingCity || lead.living_city}`);
+  parts.push(`Application submitted: ${conversation.application_completed || lead ? 'yes' : 'not yet'}`);
+  if (lead?.interview_date) parts.push(`Walk-in interview date: ${formatInterviewDate(new Date(lead.interview_date))}`);
+  if (conversation.office) parts.push(`Messaging the ${conversation.office} office's WhatsApp`);
+  const history = db
+    .prepare('SELECT direction, message FROM message_logs WHERE phone = ? ORDER BY id DESC LIMIT 9')
+    .all(conversation.contact_id)
+    .reverse()
+    .slice(0, -1) // the last row is the message being answered right now
+    .filter((m) => m.message && !m.message.startsWith('/api/media/'));
+  return { candidate: parts.join('\n'), history };
+}
+
+async function tryFreeForm(text, knowledge, pendingStage, conversation, { escalateUnanswered = false } = {}) {
   if (!text) return { handled: false };
+
+  const myInterview = tryMyInterviewQuestion(text, knowledge, conversation);
+  if (myInterview) {
+    const nudge = messages.guideBackToField(pendingStage);
+    return { handled: true, reply: `${myInterview}\n\n${nudge}` };
+  }
 
   if (FRUSTRATION_RE.test(text)) {
     const nudge = messages.guideBackToField(pendingStage);
@@ -232,7 +336,10 @@ async function tryFreeForm(text, knowledge, pendingStage, conversation) {
     return { handled: true, reply: `${resultQuestion.reply}\n\n${nudge}` };
   }
 
-  const answer = await llm.answerFromKnowledgeBase(text, knowledge, { allowSmallTalk: pendingStage === null });
+  const answer = await llm.answerFromKnowledgeBase(text, knowledge, {
+    allowSmallTalk: pendingStage === null,
+    context: buildAnswerContext(conversation),
+  });
   if (!answer || answer === 'NOT_RELEVANT') {
     // Only log things that actually look like a question/knowledge request -
     // not every mistyped phone number or stray word that fails a field
@@ -240,7 +347,8 @@ async function tryFreeForm(text, knowledge, pendingStage, conversation) {
     // Panel's Learning Center so a human can teach the bot the right answer
     // (see services/learning.js for why this stays human-reviewed rather
     // than fully automatic).
-    const looksLikeQuestion = LOOKS_LIKE_QUESTION_RE.test((text || '').trim());
+    const looksLikeQuestion =
+      LOOKS_LIKE_QUESTION_RE.test((text || '').trim()) || (escalateUnanswered && INFO_TOPIC_RE.test(text));
     if (looksLikeQuestion || text.trim().split(/\s+/).length >= 4) {
       learning.logUnanswered({
         channel: conversation?.channel || 'whatsapp',
@@ -256,6 +364,11 @@ async function tryFreeForm(text, knowledge, pendingStage, conversation) {
     // Only while a field is pending - that's the case where an unanswered
     // question used to be mistaken for the field's answer. At the main menu a
     // question the bot can't answer keeps the plain "couldn't understand" reply.
+    if (looksLikeQuestion && conversation && pendingStage === null && escalateUnanswered) {
+      conversation.escalation_pending = 1;
+      conversation.unread = 1;
+      return { handled: true, reply: messages.questionForwardedToHr(messages.menuFooter()) };
+    }
     if (looksLikeQuestion && conversation && pendingStage !== null) {
       conversation.escalation_pending = 1;
       conversation.unread = 1;
@@ -273,7 +386,7 @@ async function tryFreeForm(text, knowledge, pendingStage, conversation) {
 
 function currentMenuText(conversation) {
   if (conversation.stage === STAGES.GENERAL_INFO_LOCATION) return messages.askWhichOfficeLocation();
-  return messages.mainMenu(conversation.channel);
+  return messages.mainMenu(conversation.channel, conversation.office);
 }
 
 // If this phone+city already has an interview_date on file within the
@@ -284,17 +397,51 @@ function currentMenuText(conversation) {
 // stage handler below (candidate freshly re-answers city after being
 // re-asked) - both are real places a RETURNING candidate's city becomes
 // trustworthy enough to check, per the comments at each call site.
-function alreadyHasRecentInterviewReply(conversation, knowledge, city) {
+function startOfToday() {
+  const d = new Date();
+  d.setHours(0, 0, 0, 0);
+  return d.getTime();
+}
+
+// This candidate's interview already on file for `city` within the
+// re-application cooldown, and whether it is still upcoming (today or later)
+// or already passed (they missed it).
+function existingInterviewFor(conversation, city) {
   const phone = resolveCandidatePhone(conversation);
-  const existingLead = leadsService.findLeadByPhoneAndCity(phone, city);
-  const withinCooldown =
-    existingLead?.interview_date != null && Date.now() - existingLead.interview_date < RESCHEDULE_COOLDOWN_MS;
-  if (!withinCooldown) return null;
-  const office = knowledge.offices[city];
-  const dateStr = formatInterviewDate(new Date(existingLead.interview_date));
-  const roleTitle = conversation.data.jobTitle || knowledge.openRoles[0]?.title;
-  const shiftHours = roleTerms(knowledge, city, { title: roleTitle }).workingHours;
-  return messages.alreadyHasRecentInterview(conversation.data.name, office, dateStr, knowledge.website, shiftHours);
+  const lead = leadsService.findLeadByPhoneAndCity(phone, city);
+  if (lead?.interview_date == null) return null;
+  if (Date.now() - lead.interview_date >= RESCHEDULE_COOLDOWN_MS) return null;
+  return { lead, upcoming: lead.interview_date >= startOfToday() };
+}
+
+function roleFor(conversation, knowledge, city, lead) {
+  return conversation.data.jobTitle || lead?.job_applied_for || openRolesAt(knowledge, city)[0]?.title || knowledge.openRoles?.[0]?.title;
+}
+
+function existingInterviewMessage(conversation, knowledge, city, existing) {
+  const dateStr = formatInterviewDate(new Date(existing.lead.interview_date));
+  const name = conversation.data.name || existing.lead.name;
+  if (!existing.upcoming) {
+    // A past date is never quoted as if still pending (a real glitch) - and
+    // the conversation is marked completed so "reschedule to <day>" works.
+    conversation.application_completed = true;
+    conversation.completed_city = city;
+    const office = knowledge.offices[city] || {};
+    return messages.pastInterviewOnFile(name, dateStr, office.callNumber || office.whatsapp);
+  }
+  return messages.alreadyHasRecentInterview({
+    knowledge,
+    city,
+    role: roleFor(conversation, knowledge, city, existing.lead),
+    name,
+    dateStr,
+  });
+}
+
+function alreadyHasRecentInterviewReply(conversation, knowledge, city) {
+  const existing = existingInterviewFor(conversation, city);
+  if (!existing) return null;
+  return existingInterviewMessage(conversation, knowledge, city, existing);
 }
 
 // Figures out the next missing field and enters (or re-enters) the apply
@@ -316,15 +463,14 @@ function enterApplyFlow(conversation, knowledge) {
 
   if (!data.sourceOffice) data.sourceOffice = conversation.office || conversation.channel;
 
-  const openRoles = knowledge.openRoles || [];
+  // Only positions open in at least one office (or, once the city is known,
+  // open in THAT city) are offered - see Company Info "Hiring at <city>".
+  const openRoles = openRolesAt(knowledge, data.livingCity || null);
   if (!data.jobTitle) {
-    if (openRoles.length > 1) {
-      conversation.stage = STAGES.APPLY_ROLE;
-      return messages.askWhichRole(openRoles);
-    }
+    if (openRoles.length > 1) return askRoleChoice(conversation, openRoles);
     // Single open role - fold the role name into the same first message
     // rather than making the candidate confirm a role there's no choice about.
-    data.jobTitle = openRoles[0]?.title || 'Business Sales Executive';
+    data.jobTitle = openRoles[0]?.title || knowledge.openRoles?.[0]?.title || 'Business Sales Executive';
   }
 
   if (!data.name) {
@@ -370,8 +516,54 @@ function enterApplyFlow(conversation, knowledge) {
   const nudge = messages.alreadyAppliedNudge(conversation.completed_city || data.livingCity);
   data.livingCity = null;
   data.cvLink = null;
+  // A real bug: reachedConfirm/cvSkipped left over from the FIRST
+  // application sent the re-applicant straight from city to the summary
+  // ("CV: Received") without ever asking for a CV for the new application.
+  data.reachedConfirm = false;
+  data.cvSkipped = false;
   conversation.stage = STAGES.APPLY_CITY;
   return `${nudge}\n\n${messages.askCity()}`;
+}
+
+// Asks which position, remembering exactly which list was shown so the
+// number the candidate replies with maps to the same position.
+function askRoleChoice(conversation, roles) {
+  conversation.data.roleChoices = roles.map((r) => r.title);
+  conversation.stage = STAGES.APPLY_ROLE;
+  return messages.askWhichRole(roles);
+}
+
+// After a mid-flow detour (e.g. re-picking the position because the chosen
+// one isn't open in their city), continue with whatever is still missing.
+function nextMissingStep(conversation, knowledge) {
+  const data = conversation.data;
+  if (data.reachedConfirm) {
+    conversation.stage = STAGES.APPLY_CONFIRM;
+    return messages.confirmationSummary(data);
+  }
+  if (!data.name) {
+    conversation.stage = STAGES.APPLY_NAME;
+    return messages.askNameForRole(data.jobTitle);
+  }
+  if (conversation.channel !== 'whatsapp' && !data.phone) {
+    conversation.stage = STAGES.APPLY_PHONE;
+    return messages.askPhone();
+  }
+  if (!data.email && !data.emailSkipped) {
+    conversation.stage = STAGES.APPLY_EMAIL;
+    return messages.askEmail();
+  }
+  if (!data.livingCity) {
+    conversation.stage = STAGES.APPLY_CITY;
+    return messages.askCity();
+  }
+  const reminder = alreadyHasRecentInterviewReply(conversation, knowledge, data.livingCity);
+  if (reminder) {
+    conversation.stage = STAGES.IDLE;
+    return reminder;
+  }
+  conversation.stage = STAGES.APPLY_CV;
+  return messages.askCv(conversation.channel);
 }
 
 // The candidate's contactable phone number: on WhatsApp this IS the contact
@@ -440,17 +632,52 @@ async function finalizeApplication(conversation, knowledge, city, cvLink, interv
   conversation.completed_city = city;
   conversation.stage = STAGES.IDLE;
 
-  return messages.applicationConfirmation(data.name, city, conversation.channel);
+  return messages.applicationConfirmation({
+    knowledge,
+    city,
+    role: lead.jobAppliedFor,
+    name: data.name,
+    channel: conversation.channel,
+  });
 }
 
 // After a couple of failed attempts at the same pending field, stop
 // mechanically repeating the identical prompt and reframe it around the
 // actual goal instead ("I just need X so I can schedule your interview").
+// After a THIRD failed attempt on the same field the bot stops asking
+// altogether - a real complaint: candidates phrasing things differently got
+// the same question over and over. handleIncomingMessage sees
+// needsHrHandoff and hands the chat to a person instead.
+const MAX_FIELD_RETRIES = 3;
+
 function bumpRetry(data, stage, fallbackMessage) {
   data.retryCounts = data.retryCounts || {};
   data.retryCounts[stage] = (data.retryCounts[stage] || 0) + 1;
+  if (data.retryCounts[stage] >= MAX_FIELD_RETRIES) {
+    data.needsHrHandoff = true;
+    data.retryCounts[stage] = 0;
+    return null;
+  }
   if (data.retryCounts[stage] >= 2) return messages.askForPendingFieldFirmly(stage);
   return fallbackMessage();
+}
+
+// Applies what interpretReply understood that isn't a field value: wants HR,
+// wants the menu, or is backing out. Returns a reply, or null to carry on.
+function applyGeneralIntent(conversation, intent) {
+  if (!intent) return null;
+  if (intent.intent === 'hr' && conversation.channel === 'whatsapp') return handoffToHr(conversation);
+  if (intent.intent === 'menu') {
+    conversation.stage = STAGES.MAIN_MENU;
+    return messages.mainMenu(conversation.channel, conversation.office);
+  }
+  if (intent.intent === 'decline') {
+    const data = conversation.data;
+    conversation.data = { profileUsername: data.profileUsername, sourceOffice: data.sourceOffice };
+    conversation.stage = STAGES.MAIN_MENU;
+    return `${messages.declinedApplyAck()}\n\n${messages.mainMenu(conversation.channel, conversation.office)}`;
+  }
+  return null;
 }
 
 function resetRetry(data, stage) {
@@ -470,7 +697,7 @@ async function collectApplyField(conversation, knowledge, { text, media }) {
   if (DECLINE_APPLY_RE.test(text || '')) {
     conversation.data = { profileUsername: data.profileUsername, sourceOffice: data.sourceOffice };
     conversation.stage = STAGES.MAIN_MENU;
-    return `${messages.declinedApplyAck()}\n\n${messages.mainMenu(conversation.channel)}`;
+    return `${messages.declinedApplyAck()}\n\n${messages.mainMenu(conversation.channel, conversation.office)}`;
   }
 
   // If the candidate already reached confirmation once, we're re-collecting
@@ -483,18 +710,40 @@ async function collectApplyField(conversation, knowledge, { text, media }) {
   const isEditingAfterConfirm = !!data.reachedConfirm;
 
   if (stage === STAGES.APPLY_ROLE) {
-    const openRoles = knowledge.openRoles || [];
-    const idx = parseInt(normalizedText(text), 10) - 1;
-    if (Number.isInteger(idx) && openRoles[idx]) {
-      data.jobTitle = openRoles[idx].title;
+    // The exact list that was shown (see askRoleChoice) - falls back to the
+    // current open positions for conversations started before this existed.
+    const shown = Array.isArray(data.roleChoices) && data.roleChoices.length
+      ? data.roleChoices
+      : openRolesAt(knowledge, data.livingCity || null).map((r) => r.title);
+    const key = normalizedText(text);
+    let picked = null;
+    const idx = /^\d+$/.test(key) ? parseInt(key, 10) - 1 : -1;
+    if (shown[idx]) picked = shown[idx];
+    if (!picked) picked = shown.find((t) => t.toLowerCase() === key) || null;
+    if (picked) {
+      data.jobTitle = picked;
+      data.roleChoices = null;
       resetRetry(data, stage);
       if (isEditingAfterConfirm) {
         conversation.stage = STAGES.APPLY_CONFIRM;
         return messages.confirmationSummary(data);
       }
+      if (data.name) return nextMissingStep(conversation, knowledge);
       conversation.stage = STAGES.APPLY_NAME;
       return messages.askNameForRole(data.jobTitle);
     }
+    // At this step the candidate may also answer with a different city
+    // (offered by roleNotOpenInCity) - re-run the city step for it.
+    if (data.livingCity && !/^\d+$/.test(key) && resolveCity(text) && resolveCity(text) !== data.livingCity) {
+      conversation.stage = STAGES.APPLY_CITY;
+      return collectApplyField(conversation, knowledge, { text, media });
+    }
+    const intent = await llm.interpretReply(stage, text, { choices: shown });
+    if (intent?.intent === 'answer' && shown.includes(intent.value)) {
+      return collectApplyField(conversation, knowledge, { text: intent.value, media });
+    }
+    const general = applyGeneralIntent(conversation, intent);
+    if (general) return general;
     const ff = await tryFreeForm(text, knowledge, stage, conversation);
     if (ff.handled) return ff.reply;
     return bumpRetry(data, stage, messages.invalidRole);
@@ -507,7 +756,24 @@ async function collectApplyField(conversation, knowledge, { text, media }) {
       if (ff.handled) return ff.reply;
     }
     if (!text || !text.trim()) return messages.rolesOpenIntro(knowledge);
-    data.name = text.trim();
+    // A bare number (e.g. a tap on an old menu, or "1") is never a name.
+    if (/^[\d\s.+-]+$/.test(text.trim())) return bumpRetry(data, stage, () => 'Please type your full name (e.g. Ali Khan).');
+    let name = cleanName(text);
+    // A long sentence is rarely just a name ("I want to apply but first tell
+    // me...") - let the interpreter pull out the name or the real intent.
+    if (!name || name.split(/\s+/).length > 4 || /\d/.test(name)) {
+      const intent = await llm.interpretReply(stage, text);
+      const general = applyGeneralIntent(conversation, intent);
+      if (general) return general;
+      if (intent?.intent === 'answer' && intent.value && !/\d/.test(intent.value)) {
+        name = intent.value;
+      } else if (intent && intent.intent !== 'answer') {
+        const ff = await tryFreeForm(text, knowledge, stage, conversation);
+        if (ff.handled) return ff.reply;
+        return bumpRetry(data, stage, () => 'Please type just your full name (e.g. Ali Khan).');
+      }
+    }
+    data.name = (name || text.trim()).slice(0, 100);
     resetRetry(data, stage);
     if (isEditingAfterConfirm) {
       conversation.stage = STAGES.APPLY_CONFIRM;
@@ -584,6 +850,21 @@ async function collectApplyField(conversation, knowledge, { text, media }) {
     if (city) {
       data.livingCity = city;
       resetRetry(data, stage);
+      // The position they picked may not be open in this city (Company Info
+      // "Hiring at <city>" off) - offer what IS open there instead of
+      // booking an interview for a job that city isn't hiring for.
+      if (data.jobTitle && !isRoleOpenAt(knowledge, city, data.jobTitle)) {
+        const rolesThere = openRolesAt(knowledge, city);
+        if (!rolesThere.length) {
+          data.livingCity = null;
+          return messages.cityNotHiring(city);
+        }
+        const roleWas = data.jobTitle;
+        data.jobTitle = null;
+        conversation.data.roleChoices = rolesThere.map((r) => r.title);
+        conversation.stage = STAGES.APPLY_ROLE;
+        return messages.roleNotOpenInCity(roleWas, city, rolesThere);
+      }
       // Checked BEFORE the isEditingAfterConfirm branch below (not just in
       // the fresh-collection path) because reachedConfirm, once set on a
       // completed application, is never cleared - a candidate messaging
@@ -605,6 +886,19 @@ async function collectApplyField(conversation, knowledge, { text, media }) {
       }
       conversation.stage = STAGES.APPLY_CV;
       return messages.askCv(conversation.channel);
+    }
+    const intent = await llm.interpretReply(stage, text);
+    if (intent?.intent === 'answer' && ['Faisalabad', 'Lahore', 'Islamabad'].includes(intent.value)) {
+      return collectApplyField(conversation, knowledge, { text: intent.value, media });
+    }
+    const general = applyGeneralIntent(conversation, intent);
+    if (general) return general;
+    if (intent?.intent === 'other_city') {
+      return bumpRetry(
+        data,
+        stage,
+        () => `We don't have an office in ${intent.value || 'that city'} yet - our offices are in Faisalabad, Lahore and Islamabad. Which one would be most convenient for you to come to? (1. Faisalabad 2. Lahore 3. Islamabad)`
+      );
     }
     const ff = await tryFreeForm(text, knowledge, stage, conversation);
     if (ff.handled) return ff.reply;
@@ -671,7 +965,7 @@ async function collectApplyField(conversation, knowledge, { text, media }) {
     return handleConfirmStage(conversation, knowledge, text);
   }
 
-  return messages.mainMenu(conversation.channel);
+  return messages.mainMenu(conversation.channel, conversation.office);
 }
 
 // Per explicit instruction: caps walk-in interviews at 80/day for any one
@@ -712,39 +1006,37 @@ function resolveNextAvailableInterviewDate(city) {
 async function handleConfirmStage(conversation, knowledge, text) {
   const data = conversation.data;
   const key = normalizedText(text);
+  const fieldMatch = key.match(changeFieldRegex(conversation.channel));
 
-  if (AFFIRMATIVE_RE.test(key)) {
-    const phone = resolveCandidatePhone(conversation);
-    const existingLead = leadsService.findLeadByPhoneAndCity(phone, data.livingCity);
-    const withinCooldown =
-      existingLead?.interview_date != null && Date.now() - existingLead.interview_date < RESCHEDULE_COOLDOWN_MS;
-
-    const interviewDateObj = withinCooldown
-      ? new Date(existingLead.interview_date)
+  // "correct my email" / "ok but change city" start with an affirmative word
+  // but are edit requests - a real bug finalized those with the old details.
+  // Only a reply that names no field and has no "change/wrong/but" counts.
+  const wantsEdit = !!fieldMatch || /\b(change|wrong|galat|ghalat|edit|update|but|lekin|magar|not)\b/i.test(key);
+  if (AFFIRMATIVE_RE.test(key) && !wantsEdit) {
+    const existing = existingInterviewFor(conversation, data.livingCity);
+    const keepExisting = existing?.upcoming;
+    const interviewDateObj = keepExisting
+      ? new Date(existing.lead.interview_date)
       : resolveNextAvailableInterviewDate(data.livingCity);
     const confirmMsg = await finalizeApplication(conversation, knowledge, data.livingCity, data.cvLink, interviewDateObj);
-    const office = knowledge.offices[data.livingCity];
-    const dateStr = formatInterviewDate(interviewDateObj);
-    // Always the CURRENT shift hours for this candidate's office + role (see
-    // Company Info -> Offices -> Hiring details) - a real glitch found live:
-    // this invite used to quote a hardcoded "3:00 PM to 12:00 AM" no matter
-    // what was actually saved there, so an admin changing a shift's timings
-    // had no effect on what candidates were actually told.
-    const roleTitle = data.jobTitle || knowledge.openRoles[0]?.title;
-    const shiftHours = roleTerms(knowledge, data.livingCity, { title: roleTitle }).workingHours;
-    const followUp = withinCooldown
-      ? messages.alreadyHasRecentInterview(data.name, office, dateStr, knowledge.website, shiftHours)
-      : messages.interviewInvite(data.name, office, dateStr, knowledge.website, shiftHours);
+    // Everything below is rendered from the admin-editable templates
+    // (Message Templates) + current Company Info for this office/position.
+    const ctx = {
+      knowledge,
+      city: data.livingCity,
+      role: data.jobTitle || openRolesAt(knowledge, data.livingCity)[0]?.title,
+      name: data.name,
+      dateStr: formatInterviewDate(interviewDateObj),
+    };
+    const followUp = keepExisting ? messages.alreadyHasRecentInterview(ctx) : messages.interviewInvite(ctx);
     return `${confirmMsg}\n\n${followUp}`;
   }
 
-  const fieldMatch = key.match(changeFieldRegex(conversation.channel));
   if (fieldMatch) {
     const field = fieldMatch[1];
     if (field === 'role') {
       data.jobTitle = null;
-      conversation.stage = STAGES.APPLY_ROLE;
-      return messages.askWhichRole(knowledge.openRoles || []);
+      return askRoleChoice(conversation, openRolesAt(knowledge, data.livingCity || null));
     }
     if (field === 'name') {
       data.name = null;
@@ -766,14 +1058,26 @@ async function handleConfirmStage(conversation, knowledge, text) {
     return messages.reAskCity();
   }
 
-  if (NEGATIVE_RE.test(key)) {
+  if (NEGATIVE_RE.test(key) || (AFFIRMATIVE_RE.test(key) && wantsEdit)) {
     return messages.askWhichFieldToChange(conversation.channel !== 'whatsapp');
   }
+
+  // Free wording ("jee bilkul theek hai", "email ghalat likha hai") the
+  // rules above didn't catch - understood instead of re-sending the summary.
+  const intent = await llm.interpretReply(STAGES.APPLY_CONFIRM, text);
+  if (intent?.intent === 'confirm') return handleConfirmStage(conversation, knowledge, 'yes');
+  if (intent?.intent === 'change') {
+    const allowed = conversation.channel === 'whatsapp' ? ['role', 'name', 'email', 'city'] : ['role', 'name', 'phone', 'email', 'city'];
+    if (allowed.includes(intent.field)) return handleConfirmStage(conversation, knowledge, intent.field);
+    return messages.askWhichFieldToChange(conversation.channel !== 'whatsapp');
+  }
+  const general = applyGeneralIntent(conversation, intent);
+  if (general) return general;
 
   const ff = await tryFreeForm(text, knowledge, STAGES.APPLY_CONFIRM, conversation);
   if (ff.handled) return ff.reply;
 
-  return messages.confirmationSummary(data);
+  return bumpRetry(data, STAGES.APPLY_CONFIRM, () => messages.confirmationSummary(data));
 }
 
 // A candidate who already has an interview scheduled asking to move it to a
@@ -794,13 +1098,33 @@ async function tryHandleReschedule(conversation, knowledge, text) {
   if (resolved.isFirstSaturdayHoliday) return messages.rescheduleFirstSaturdayClosed();
 
   const city = conversation.completed_city;
-  const office = knowledge.offices[city];
   const phone = resolveCandidatePhone(conversation);
-  await leadsService.updateInterviewDate(phone, city, resolved.date.getTime());
+  const lead = leadsService.findLeadByPhoneAndCity(phone, city);
+  // HR may have deleted the lead - never confirm a reschedule that changed nothing.
+  if (!lead) return messages.rescheduleNoApplication();
 
-  const roleTitle = conversation.data.jobTitle || knowledge.openRoles[0]?.title;
-  const shiftHours = roleTerms(knowledge, city, { title: roleTitle }).workingHours;
-  return messages.rescheduleConfirmed(conversation.data.name, office, formatInterviewDate(resolved.date), knowledge.website, shiftHours);
+  // Same 80/day cap as new bookings - roll forward to the next open day if
+  // the requested one is already full. The count check and the local DB
+  // write below run with no await in between, so concurrent requests can't
+  // both squeeze into the last slot.
+  let date = resolved.date;
+  for (let i = 0; i < 60 && leadsService.countInterviewsOnDate(city, date.getTime()) >= MAX_INTERVIEWS_PER_OFFICE_PER_DAY; i++) {
+    date = nextInterviewDayAfter(date);
+  }
+  const rolledForward = date.getTime() !== resolved.date.getTime();
+  await leadsService.updateInterviewDate(phone, city, date.getTime());
+
+  const ctx = {
+    knowledge,
+    city,
+    role: roleFor(conversation, knowledge, city, lead),
+    name: conversation.data.name || lead.name,
+    dateStr: formatInterviewDate(date),
+  };
+  const confirmed = messages.rescheduleConfirmed(ctx);
+  return rolledForward
+    ? `${messages.rescheduleDayFull(formatInterviewDate(resolved.date), ctx.dateStr)}\n\n${confirmed}`
+    : confirmed;
 }
 
 async function routeMessage(conversation, knowledge, { text, media }) {
@@ -815,13 +1139,23 @@ async function routeMessage(conversation, knowledge, { text, media }) {
     STAGES.APPLY_CONFIRM,
   ].includes(conversation.stage);
 
-  if (isApplyStage) {
-    return collectApplyField(conversation, knowledge, { text, media });
+  // "Connect with HR" (WhatsApp only, per explicit instruction): the menu
+  // option / list tap, or asking for a person in their own words - works at
+  // any stage, even mid-application.
+  if (conversation.channel === 'whatsapp' && (key === 'connect with hr' || HR_REQUEST_RE.test(text || ''))) {
+    return handoffToHr(conversation);
   }
 
+  // "menu"/"hi" always works - the bot itself tells candidates to reply
+  // "menu", and mid-application it used to be swallowed as their name/city.
+  // Details collected so far are kept, so picking "1" again resumes.
   if (isMenuTrigger(text)) {
     conversation.stage = STAGES.MAIN_MENU;
-    return messages.mainMenu(conversation.channel);
+    return messages.mainMenu(conversation.channel, conversation.office);
+  }
+
+  if (isApplyStage) {
+    return collectApplyField(conversation, knowledge, { text, media });
   }
 
   if (conversation.stage === STAGES.GENERAL_INFO_LOCATION) {
@@ -846,15 +1180,10 @@ async function routeMessage(conversation, knowledge, { text, media }) {
   }
   if (key === '3') return messages.officeTimings(knowledge);
   if (key === '4') return messages.basicSalaryAnswer(knowledge);
-  // "Contact with HR" - per explicit instruction, flags the chat exactly
-  // like an unanswerable mid-application question does (escalation_pending +
-  // unread), so it shows highlighted/unread in the Conversations inbox and
-  // HR knows a real reply is owed - no bot answer is attempted at all.
-  if (key === '5') {
-    conversation.escalation_pending = 1;
-    conversation.unread = 1;
-    return messages.contactHrAck();
-  }
+  // "5" = Connect with HR - WhatsApp only (Facebook/Instagram menus have
+  // just 4 options). The chat is flagged unread for HR and the bot never
+  // replies in it again until HR turns it back on.
+  if (key === '5' && conversation.channel === 'whatsapp') return handoffToHr(conversation);
 
   const reschedule = await tryHandleReschedule(conversation, knowledge, text);
   if (reschedule) return reschedule;
@@ -865,9 +1194,21 @@ async function routeMessage(conversation, knowledge, { text, media }) {
   // generic knowledge-base answerer never gets a chance to deflect it with a
   // generic "apply through our website/email" style answer instead of
   // actually collecting their details (see APPLY_INTENT_RE above).
-  if (APPLY_INTENT_RE.test(text || '')) return enterApplyFlow(conversation, knowledge);
+  if (APPLY_INTENT_RE.test(text || '')) {
+    // "minimum age to apply?" / "salary for this job?" - a question about
+    // applying, not a request to apply: answer it (or forward it to HR).
+    if (INFO_TOPIC_RE.test(text)) {
+      const answered = await tryFreeForm(text, knowledge, null, conversation, { escalateUnanswered: true });
+      if (answered.handled) return answered.reply;
+    }
+    return enterApplyFlow(conversation, knowledge);
+  }
 
-  const ff = await tryFreeForm(text, knowledge, null, conversation);
+  // A scheduled/applied candidate's real question the bot can't answer goes
+  // to HR (flagged in the inbox) instead of "I couldn't understand that".
+  const ff = await tryFreeForm(text, knowledge, null, conversation, {
+    escalateUnanswered: !!conversation.application_completed,
+  });
   if (ff.handled) return ff.reply;
   return `${messages.sorryCannotAnswer()}\n\n${currentMenuText(conversation)}`;
 }
@@ -900,7 +1241,9 @@ function buildWhatsAppInteractive(conversation, knowledge, reply) {
   // WhatsApp's hard 3-button limit for "reply buttons", so this uses an
   // interactive LIST instead (same shape the old, now-removed General
   // Information sub-menu used to use) - up to 10 rows supported.
-  if (stage === STAGES.MAIN_MENU && reply.includes('How may I help you today?')) {
+  // Detected by the option list itself (built by code), not the greeting
+  // wording - the greeting is editable in Message Templates.
+  if (stage === STAGES.MAIN_MENU && reply.includes('1️⃣ Applying For Job') && reply.includes('5️⃣ Connect with HR')) {
     return {
       list: {
         body: withoutInstruction,
@@ -912,7 +1255,7 @@ function buildWhatsAppInteractive(conversation, knowledge, reply) {
               { id: 'menu_locations', title: 'Office Locations' },
               { id: 'menu_timings', title: 'Office Timings' },
               { id: 'menu_salary', title: 'Basic Salary' },
-              { id: 'menu_hr', title: 'Contact with HR' },
+              { id: 'menu_hr', title: 'Connect with HR' },
             ],
           },
         ],
@@ -946,15 +1289,16 @@ function buildWhatsAppInteractive(conversation, knowledge, reply) {
     };
   }
 
-  if (stage === STAGES.APPLY_ROLE && reply.includes('hiring for multiple roles')) {
-    const openRoles = knowledge.openRoles || [];
+  if (stage === STAGES.APPLY_ROLE && (reply.includes('hiring for multiple roles') || reply.includes('Positions currently open in'))) {
+    const titles = conversation.data.roleChoices || openRolesAt(knowledge, conversation.data.livingCity || null).map((r) => r.title);
     return {
       list: {
         body: withoutInstruction,
         buttonLabel: 'Choose a role',
         sections: [
           {
-            rows: openRoles.slice(0, 10).map((r, i) => ({ id: `role_${i + 1}`, title: r.title })),
+            // WhatsApp caps a list row title at 24 characters.
+            rows: titles.slice(0, 10).map((t, i) => ({ id: `role_${i + 1}`, title: t.slice(0, 24) })),
           },
         ],
       },
@@ -1105,10 +1449,24 @@ async function handleIncomingMessage({ channel = 'whatsapp', officeCity, from, t
   let reply;
 
   if (await isAbusive(text)) {
-    reply = `${messages.abusiveRedirect()}\n\n${currentMenuText(conversation)}`;
+    // Mid-application, point back to the pending field - showing the 1-5
+    // menu there made the next "1" get saved as their name.
+    const isApplyStage = Object.prototype.hasOwnProperty.call(messages.PENDING_FIELD_LABELS, conversation.stage);
+    reply = isApplyStage
+      ? `${messages.abusiveRedirect()}\n\n${messages.guideBackToField(conversation.stage)}`
+      : `${messages.abusiveRedirect()}\n\n${currentMenuText(conversation)}`;
   } else {
     reply = await routeMessage(conversation, knowledge, { text, media });
-    if (wasReset && conversation.application_completed && conversation.completed_city) {
+    if (conversation.data.needsHrHandoff) {
+      // Same field failed 3 times (see bumpRetry) - stop repeating the
+      // question and hand the chat to a person. On WhatsApp the bot then
+      // stays silent; on Facebook/Instagram the chat is flagged for HR too.
+      delete conversation.data.needsHrHandoff;
+      conversation.human_takeover = 1;
+      conversation.escalation_pending = 1;
+      conversation.unread = 1;
+      reply = messages.loopHandoffToHr();
+    } else if (wasReset && conversation.application_completed && conversation.completed_city) {
       reply = `${messages.welcomeBackPrefix(conversation.completed_city)}${reply}`;
     }
   }
@@ -1116,6 +1474,14 @@ async function handleIncomingMessage({ channel = 'whatsapp', officeCity, from, t
   // State must be persisted before the reply is sent, per spec Section 7,
   // so a crash between save and send never loses conversation progress.
   save(conversation);
+
+  // HR may have taken this chat over (manual reply / inbox toggle) while the
+  // bot was still working out its answer - in that case stay silent.
+  const fresh = db.prepare('SELECT human_takeover FROM conversations WHERE contact_id = ?').get(contactId);
+  if (fresh?.human_takeover && !conversation.human_takeover) {
+    return { contactId, reply: null, stage: conversation.stage };
+  }
+  if (!reply) return { contactId, reply: null, stage: conversation.stage };
 
   let waMessageId = null;
   if (channel === 'whatsapp') {
@@ -1138,4 +1504,24 @@ async function handleIncomingMessage({ channel = 'whatsapp', officeCity, from, t
   return { contactId, reply, stage: conversation.stage };
 }
 
-module.exports = { handleIncomingMessage };
+// Messages from the SAME contact are processed strictly one at a time, in
+// arrival order. The webhook fires handleIncomingMessage without awaiting,
+// so two quick messages (or a text + CV sent together) used to run in
+// parallel: both loaded the same conversation state, and whichever saved
+// last silently erased the other's progress. Different contacts still run
+// fully in parallel.
+const contactQueues = new Map();
+
+function serializedHandleIncomingMessage(args) {
+  const key = `${args.channel || 'whatsapp'}:${args.from}`;
+  const prev = contactQueues.get(key) || Promise.resolve();
+  const run = prev.catch(() => {}).then(() => handleIncomingMessage(args));
+  const tail = run.catch(() => {});
+  contactQueues.set(key, tail);
+  tail.then(() => {
+    if (contactQueues.get(key) === tail) contactQueues.delete(key);
+  });
+  return run;
+}
+
+module.exports = { handleIncomingMessage: serializedHandleIncomingMessage };

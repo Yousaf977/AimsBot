@@ -4,6 +4,7 @@ const metaMessaging = require('./metaMessaging');
 const mediaStore = require('./mediaStore');
 const audioTranscode = require('./audioTranscode');
 const leadsService = require('./leads');
+const learning = require('./learning');
 const { logMessage } = require('../conversation/state');
 
 const SOCIAL_CHANNELS = ['messenger', 'instagram'];
@@ -233,22 +234,25 @@ function assertIsSocialContact(contactId, officeScope, createdAfter) {
 // NOT `escalation_pending` - HR could open a chat, get distracted, and move
 // on without actually answering; that flag only clears once a genuine reply
 // goes out (see sendHumanReply/sendSocialReply below).
-function readThreadRows(contactId, limit) {
-  db.prepare('UPDATE conversations SET unread = 0 WHERE contact_id = ?').run(contactId);
+// `markRead: false` is for background polls of an already-open thread -
+// `unread` is shared by every HR user, so clearing it on each 1.5s poll would
+// hide new messages from everyone else (routes pass ?markRead=0).
+function readThreadRows(contactId, limit, { markRead = true } = {}) {
+  if (markRead) db.prepare('UPDATE conversations SET unread = 0 WHERE contact_id = ?').run(contactId);
   const rows = db
     .prepare('SELECT id, ts, direction, message, status, status_detail FROM message_logs WHERE phone = ? ORDER BY id DESC LIMIT ?')
     .all(contactId, limit);
   return rows.reverse();
 }
 
-function getThread(contactId, office, limit = 300, createdAfter) {
+function getThread(contactId, office, limit = 300, createdAfter, options) {
   assertContactBelongsToOffice(contactId, office, createdAfter);
-  return readThreadRows(contactId, limit);
+  return readThreadRows(contactId, limit, options);
 }
 
-function getSocialThread(contactId, officeScope, limit = 300, createdAfter) {
+function getSocialThread(contactId, officeScope, limit = 300, createdAfter, options) {
   assertIsSocialContact(contactId, officeScope, createdAfter);
-  return readThreadRows(contactId, limit);
+  return readThreadRows(contactId, limit, options);
 }
 
 function setHumanTakeover(contactId, office, enabled, createdAfter) {
@@ -274,14 +278,21 @@ function resolveOverrideForContact(contactId) {
   return secondary ? { phoneNumberId: secondary.phone_number_id, accessToken: secondary.access_token } : undefined;
 }
 
-// Sends a message AS the human agent, bypassing the bot entirely - only
-// callable while human_takeover is on for this contact (enforced by the
-// route). Reuses the exact same sender the bot itself uses for that
+// Replying as a human always puts the chat into human takeover first
+// (synchronously, before any await) - otherwise, with several HR users, one
+// could reply while takeover is off and the bot would keep answering too.
+function ensureHumanTakeover(contactId) {
+  db.prepare('UPDATE conversations SET human_takeover = 1 WHERE contact_id = ? AND human_takeover = 0').run(contactId);
+}
+
+// Sends a message AS the human agent, bypassing the bot entirely - turns
+// human_takeover on for this contact if it wasn't already. Reuses the exact same sender the bot itself uses for that
 // contact's channel (WhatsApp, Messenger, or Instagram - see
 // assertContactBelongsToOffice) so the candidate sees no difference in how
 // the message arrives.
 async function sendHumanReply(contactId, office, text, createdAfter) {
   const channel = assertContactBelongsToOffice(contactId, office, createdAfter);
+  ensureHumanTakeover(contactId);
   let waMessageId = null;
   if (channel === 'whatsapp') {
     const result = await whatsapp.sendText(office, contactId, text, resolveOverrideForContact(contactId));
@@ -294,6 +305,7 @@ async function sendHumanReply(contactId, office, text, createdAfter) {
   // opening the chat (see getThread) - so the inbox's blinking/pinned-to-top
   // highlight only clears once the candidate has genuinely been answered.
   db.prepare('UPDATE conversations SET escalation_pending = 0 WHERE contact_id = ?').run(contactId);
+  learning.attachHrReplyAsSuggestion(contactId, text);
 }
 
 // Social Media Chats equivalent of sendHumanReply - always Messenger/
@@ -304,9 +316,11 @@ async function sendHumanReply(contactId, office, text, createdAfter) {
 // getSocialThread/setSocialHumanTakeover.
 async function sendSocialReply(contactId, officeScope, text, createdAfter) {
   const channel = assertIsSocialContact(contactId, officeScope, createdAfter);
+  ensureHumanTakeover(contactId);
   const waMessageId = await sendViaMeta(channel, contactId, text);
   logMessage({ office: channel, phone: contactId, direction: 'out', message: text, waMessageId });
   db.prepare('UPDATE conversations SET escalation_pending = 0 WHERE contact_id = ?').run(contactId);
+  learning.attachHrReplyAsSuggestion(contactId, text);
 }
 
 // Shared prep for sendHumanMediaReply/sendSocialMediaReply: transcodes audio
@@ -358,6 +372,7 @@ async function prepareMediaForSend({ buffer, mimeType, filename, type }, { needs
 // redone in another environment, which previously broke every chat preview.
 async function sendHumanMediaReply(contactId, office, { buffer, mimeType, filename, type }, createdAfter) {
   const channel = assertContactBelongsToOffice(contactId, office, createdAfter);
+  ensureHumanTakeover(contactId);
 
   // Voice notes aren't wired up for Instagram/Messenger yet (the dashboard's
   // mic button is already hidden for those channels - this is the
@@ -390,6 +405,7 @@ async function sendHumanMediaReply(contactId, office, { buffer, mimeType, filena
 // Instagram, so no WhatsApp branch and audio is unconditionally rejected.
 async function sendSocialMediaReply(contactId, officeScope, { buffer, mimeType, filename, type }, createdAfter) {
   const channel = assertIsSocialContact(contactId, officeScope, createdAfter);
+  ensureHumanTakeover(contactId);
 
   if (type === 'audio') {
     throw new Error("Voice notes aren't supported for Instagram/Messenger yet.");

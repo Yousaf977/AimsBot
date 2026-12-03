@@ -1,6 +1,6 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { apiFetch, apiDownload, saveBlob } from '../api.js';
-import { OUTCOME_OPTIONS } from '../outcomeOptions.js';
+import { OUTCOME_OPTIONS, parseOutcomes, serializeOutcomes, applyOutcomeChange, invertOutcomeChange, patchOutcome } from '../outcomeOptions.js';
 import { REMARK_OPTIONS } from '../remarkOptions.js';
 
 const CITIES = ['Faisalabad', 'Lahore', 'Islamabad'];
@@ -42,6 +42,8 @@ export default function OutcomeTracker({ session }) {
   // one at a time, keyed by lead id.
   const [editingRemarkId, setEditingRemarkId] = useState(null);
   const [remarkDraft, setRemarkDraft] = useState('');
+  const outcomeWriteSeq = useRef(0);
+  const pendingOutcomeWrites = useRef(0);
 
   useEffect(() => {
     let cancelled = false;
@@ -50,9 +52,12 @@ export default function OutcomeTracker({ session }) {
       // Deduped server-side: one row per real candidate, even if they applied
       // to more than one city or their number is stored in different formats.
       const query = hasOfficeChoice && city ? `?city=${encodeURIComponent(city)}` : '';
+      const seqAtStart = outcomeWriteSeq.current;
       apiFetch(`/admin/outcome-candidates${query}`)
         .then((data) => {
           if (cancelled) return;
+          // Skip polls that raced a local outcome write (would revert it).
+          if (!isFirstLoad && (pendingOutcomeWrites.current > 0 || seqAtStart !== outcomeWriteSeq.current)) return;
           setLeads(data.leads);
           setError(null);
         })
@@ -69,13 +74,21 @@ export default function OutcomeTracker({ session }) {
     };
   }, [city, hasOfficeChoice]);
 
-  async function setOutcome(lead, outcomes) {
+  // change = {add:[x]} or {remove:[x]}; applied optimistically from latest state.
+  async function setOutcome(lead, change) {
+    const update = (fn) => setLeads((prev) => prev.map((l) => (l.id === lead.id ? { ...l, interview_outcome: fn(l.interview_outcome) } : l)));
+    outcomeWriteSeq.current++;
+    pendingOutcomeWrites.current++;
+    update((raw) => applyOutcomeChange(raw, change));
     try {
-      await apiFetch(`/admin/leads/${lead.id}/interview-outcome`, { method: 'PATCH', body: JSON.stringify({ outcomes: outcomes || null }) });
-      const storedOutcomes = outcomes ? JSON.stringify(outcomes) : null;
-      setLeads((prev) => prev.map((l) => (l.id === lead.id ? { ...l, interview_outcome: storedOutcomes } : l)));
+      const outcomes = await patchOutcome(apiFetch, lead.id, change);
+      if (outcomes && pendingOutcomeWrites.current === 1) update(() => serializeOutcomes(outcomes));
     } catch (err) {
+      update((raw) => applyOutcomeChange(raw, invertOutcomeChange(change)));
       setError(err.message);
+    } finally {
+      pendingOutcomeWrites.current--;
+      outcomeWriteSeq.current++;
     }
   }
 
@@ -181,15 +194,7 @@ export default function OutcomeTracker({ session }) {
               </tr>
             )}
             {filteredLeads.map((lead) => {
-              let outcomes = [];
-              if (lead.interview_outcome) {
-                try {
-                  outcomes = JSON.parse(lead.interview_outcome);
-                  if (!Array.isArray(outcomes)) outcomes = [lead.interview_outcome];
-                } catch {
-                  outcomes = [lead.interview_outcome];
-                }
-              }
+              const outcomes = parseOutcomes(lead.interview_outcome);
               const isEditingRemark = editingRemarkId === lead.id;
 
               return (
@@ -213,7 +218,7 @@ export default function OutcomeTracker({ session }) {
                           <div key={outcomeVal} style={{ display: 'flex', alignItems: 'center', gap: 2, background: 'var(--accent-soft)', padding: '2px 4px', borderRadius: 2, fontSize: 11 }}>
                             <span>{outcomeLabel}</span>
                             <button
-                              onClick={() => setOutcome(lead, outcomes.filter((o) => o !== outcomeVal).length > 0 ? outcomes.filter((o) => o !== outcomeVal) : null)}
+                              onClick={() => setOutcome(lead, { remove: [outcomeVal] })}
                               style={{ background: 'none', border: 'none', cursor: 'pointer', color: '#888', padding: 0, fontSize: 10 }}
                             >
                               ✕
@@ -224,7 +229,7 @@ export default function OutcomeTracker({ session }) {
                       <select
                         onChange={(e) => {
                           const val = e.target.value;
-                          if (val && !outcomes.includes(val)) setOutcome(lead, [...outcomes, val]);
+                          if (val && !outcomes.includes(val)) setOutcome(lead, { add: [val] });
                           e.target.value = '';
                         }}
                         style={{ fontSize: 12, padding: '2px 4px', borderRadius: 3 }}

@@ -1,8 +1,8 @@
 // All bot-facing copy lives here so wording changes never require touching
 // flow logic. Every message is kept short per spec Section 7 (1-4 lines).
 
-const { officeRoleRows } = require('../knowledge/companyKnowledge');
-const { getConfig } = require('../db');
+const { officeRoleRows, roleTerms, openRolesAt } = require('../knowledge/companyKnowledge');
+const messageTemplates = require('../services/messageTemplates');
 
 // One flat menu covering everything a candidate can ask for up front,
 // including "Contact with HR" (escalates straight to a human - see
@@ -15,27 +15,43 @@ const { getConfig } = require('../db');
 // to the top level), not on every message, since a human agent's replies
 // during takeover (see services/conversationsAdmin.js sendHumanReply) go out
 // through this exact same channel and should never carry this tag.
-function mainMenu(channel) {
-  return `[Aims Bot] 🤖
-
-Welcome to Aims Technologies! 👋 How may I help you today?
-
-1️⃣ Applying For Job
-2️⃣ Office Locations
-3️⃣ Office Timings
-4️⃣ Basic Salary
-5️⃣ Contact with HR
-
-Reply with 1, 2, 3, 4, or 5.`;
+// "Connect with HR" is a WhatsApp-only option (per explicit instruction) -
+// Facebook/Instagram menus stop at 4. The wording around {{options}} is
+// editable per office in Message Templates ("Main Menu").
+function menuOptions(channel) {
+  const base = ['1️⃣ Applying For Job', '2️⃣ Office Locations', '3️⃣ Office Timings', '4️⃣ Basic Salary'];
+  if (channel === 'whatsapp' || channel == null) {
+    return `${[...base, '5️⃣ Connect with HR'].join('\n')}\n\nReply with 1, 2, 3, 4, or 5.`;
+  }
+  return `${base.join('\n')}\n\nReply with 1, 2, 3, or 4.`;
 }
 
-// Sent the moment a candidate picks "Contact with HR" - immediately flags
-// the chat for a human reply (see flowEngine.js's key === '5' handler,
-// which sets escalation_pending/unread) rather than answering anything
-// itself, so HR sees it highlighted/unread in the Conversations inbox the
-// same way an unanswerable mid-application question already does.
-function contactHrAck() {
-  return `Thanks for reaching out! 🙏 I've notified our HR team and someone will reply to you here shortly.`;
+function mainMenu(channel, city) {
+  const scopeCity = channel === 'whatsapp' || channel == null ? city : null;
+  return messageTemplates
+    .renderTemplate('main_menu', { city: scopeCity, role: null, vars: { options: menuOptions(channel), city: scopeCity || '' } })
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+// Sent ONCE when a WhatsApp candidate picks "Connect with HR" - after it the
+// bot stays silent in that chat (human takeover). Editable per office in
+// Message Templates ("Connect with HR").
+function contactHrAck(city) {
+  const { getKnowledge } = require('../services/companyInfo');
+  const office = (city && getKnowledge().offices?.[city]) || {};
+  return messageTemplates
+    .renderTemplate('hr_handoff', {
+      city,
+      role: null,
+      vars: { city: city || '', callNumber: office.callNumber || office.whatsapp || '', landline: office.landline || '' },
+    })
+    .trim();
+}
+
+// Sent instead of asking the same question a third time.
+function loopHandoffToHr() {
+  return `Sorry, I'm having trouble understanding. 🙏 I've passed your chat to our HR team - someone will reply to you here shortly.`;
 }
 
 function welcomeBackPrefix(completedCity) {
@@ -46,7 +62,7 @@ function welcomeBackPrefix(completedCity) {
 // X" announcement with the first question in one message, matching the
 // original spec wording exactly.
 function rolesOpenIntro(knowledge) {
-  const roles = knowledge.openRoles.map((r) => r.title).join(', ');
+  const roles = openRolesAt(knowledge).map((r) => r.title).join(', ');
   return `We are currently hiring for: ${roles} 🎉
 
 To apply, I'll need a few quick details. What is your full name?`;
@@ -150,13 +166,14 @@ function cvUploadFailed() {
 // have their number since it's auto-captured; on Messenger/Instagram we
 // collected a phone number explicitly (see askPhone), so HR reaches them
 // there instead of "this" number.
-function applicationConfirmation(name, city, channel) {
+// ctx = { knowledge, city, role, name, channel } - editable from Admin
+// Settings -> Message Templates ("Application Received").
+function applicationConfirmation(ctx) {
   const contactLine =
-    channel === 'whatsapp'
+    ctx.channel === 'whatsapp'
       ? 'Our HR team will contact you directly on this WhatsApp number.'
       : 'Our HR team will contact you directly on the phone number you provided.';
-  return `Thank you, ${name}! ✅ Your application has been received and forwarded to our ${city} team.
-${contactLine} Reply "menu" if you need anything else.`;
+  return renderScoped('application_confirmation', ctx, { contactLine });
 }
 
 function confirmationSummary(data) {
@@ -215,65 +232,123 @@ function reAskPhone() {
 // (not just documentation) so "Reset to default" in the UI, and every
 // candidate who gets this message before an admin ever customizes it, see
 // EXACTLY this wording - zero behavior change until someone actually edits it.
-const DEFAULT_INTERVIEW_INVITE_TEMPLATE = `Dear {{name}}!
+const DEFAULT_INTERVIEW_INVITE_TEMPLATE = messageTemplates.DEFAULT_INTERVIEW_INVITE;
 
-Thank you for showing interest! You're invited for a Walk-in Interview on *{{date}}*, between {{interviewWindow}} (Monday to Saturday).
-Our offered shift timings are: {{shiftHours}} (including multiple short breaks).
-
-UK outbound campaign B2B — good English communication is required.
-
-*Kindly come in professional attire.*
-
-Address: {{address}}{{locationLine}}
-
-Website: {{website}}
-Office Landline: {{landline}} (Call during office hours: {{shiftHours}})
-HR Contact Number: {{callNumber}}
-
-HR Department
-Aims Technologies`;
-
-function renderTemplate(template, vars) {
-  return template.replace(/\{\{(\w+)\}\}/g, (_, key) => (vars[key] != null ? vars[key] : ''));
+function formatSalary(v) {
+  const n = Number(String(v).replace(/,/g, ''));
+  return Number.isFinite(n) && String(v).trim() !== '' ? n.toLocaleString('en-US') : String(v ?? '');
 }
 
-function interviewInvite(name, office, dateStr, website, shiftHours) {
-  const template = getConfig('interview_invite_template') || DEFAULT_INTERVIEW_INVITE_TEMPLATE;
-  const locationLine = office.mapsLink ? `\n\nLocation: ${office.mapsLink}` : '';
-  return renderTemplate(template, {
-    name,
-    date: dateStr,
-    interviewWindow: office.interviewWindow,
-    shiftHours,
-    address: office.address,
-    locationLine,
-    website,
-    landline: office.landline,
-    callNumber: office.callNumber,
+// Every {{placeholder}} value for ONE candidate at ONE office for ONE
+// position, read live from Company Info on every send - so editing an
+// address/number/salary there changes the very next message, no code change.
+// `callNumber` is the "HR Contact Number" field in Company Info; falls back to
+// the office WhatsApp number if it was left blank.
+function candidateVars({ knowledge, city, role, name, dateStr }) {
+  const office = knowledge.offices?.[city] || {};
+  const terms = roleTerms(knowledge, city, { title: role });
+  return {
+    name: name || '',
+    role: role || '',
+    city: city || '',
+    date: dateStr || '',
+    interviewWindow: terms.interviewWindow,
+    shiftHours: terms.workingHours,
+    salary: formatSalary(terms.salary),
+    jobDetails: terms.jobDetails,
+    requirements: terms.requirements,
+    address: office.address || '',
+    mapsLink: office.mapsLink || '',
+    locationLine: office.mapsLink ? `\n\nLocation: ${office.mapsLink}` : '',
+    landline: office.landline || '',
+    callNumber: office.callNumber || office.whatsapp || '',
+    whatsapp: office.whatsapp || '',
+    email: office.email || '',
+    website: knowledge.website || '',
+  };
+}
+
+// The rendered text, tidied: placeholders that resolved to blank (e.g. no
+// job details set for this position) never leave 3+ empty lines behind.
+function renderScoped(key, ctx, extraVars = {}) {
+  const text = messageTemplates.renderTemplate(key, {
+    city: ctx.city,
+    role: ctx.role,
+    vars: { ...candidateVars(ctx), ...extraVars },
   });
+  return text.replace(/\n{3,}/g, '\n\n').trim();
 }
 
-// Candidate asked to reschedule to a specific day - reuses interviewInvite
-// verbatim per the explicit spec: send the same interview template again,
-// just with the new day, rather than inventing separate reschedule wording.
-function rescheduleConfirmed(name, office, dateStr, website, shiftHours) {
-  return `No problem! Here's your updated interview schedule:\n\n${interviewInvite(name, office, dateStr, website, shiftHours)}`;
+// ctx = { knowledge, city, role, name, dateStr }
+function interviewInvite(ctx) {
+  return renderScoped('interview_invite', ctx);
+}
+
+// Candidate asked to reschedule to a specific day - by default the same
+// interview invite again, just with the new day ({{interviewInvite}}).
+function rescheduleConfirmed(ctx) {
+  return renderScoped('reschedule_confirmed', ctx, { interviewInvite: interviewInvite(ctx) });
 }
 
 // Candidate re-applied to the SAME city within the 20-day cooldown after
 // their existing interview_date (see flowEngine.js's RESCHEDULE_COOLDOWN_MS)
 // - reminds them of the interview already on file instead of silently
 // booking a brand new slot on top of it.
-function alreadyHasRecentInterview(name, office, dateStr, website, shiftHours) {
-  return `Hi ${name}! You already have a Walk-in Interview on file for *${dateStr}*, between ${office.interviewWindow} (Monday to Saturday) - no need to reapply.
+function alreadyHasRecentInterview(ctx) {
+  return renderScoped('existing_interview_reminder', ctx);
+}
 
-Address: ${office.address}
+// Admin Settings -> Message Templates live preview. `body` = unsaved text
+// being edited (null = whatever would be sent right now for that scope).
+function previewTemplate(key, { knowledge, city, role, body }) {
+  const ctx = { knowledge, city, role, name: 'Ali Khan', dateStr: 'Monday, December 1' };
+  const extra = {
+    interviewInvite: interviewInvite(ctx),
+    contactLine: 'Our HR team will contact you directly on this WhatsApp number.',
+    options: menuOptions('whatsapp'),
+  };
+  if (body == null) return renderScoped(key, ctx, extra);
+  return messageTemplates
+    .render(body, { ...candidateVars(ctx), ...extra })
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
 
-Website: ${website}
-Office Landline: ${office.landline} (Call during office hours: ${shiftHours})
-HR Contact Number: ${office.callNumber}
+// The chosen position isn't open at the city the candidate picked (Company
+// Info > Hiring details > "Hiring at <city>" switched off).
+function roleNotOpenInCity(roleTitle, city, rolesThere) {
+  return `Sorry, we're not hiring for ${roleTitle} at our ${city} office right now.
 
-If you need to reschedule, just let us know your preferred day and time.`;
+Positions currently open in ${city}:
+${rolesThere.map((r, i) => `${i + 1}. ${r.title}`).join('\n')}
+
+Reply with the position number to apply for one of these in ${city}, or reply with another city.`;
+}
+
+function cityNotHiring(city) {
+  return `Sorry, our ${city} office isn't hiring right now. Please choose another city (1. Faisalabad 2. Lahore 3. Islamabad), or reply "menu".`;
+}
+
+// Existing interview date has already passed (candidate missed it) - never
+// quote a past date as if it were still upcoming.
+function pastInterviewOnFile(name, dateStr, callNumber) {
+  return `Hi ${name}! Our records show your Walk-in Interview was scheduled for *${dateStr}*, which has already passed.
+
+If you'd like a new interview date, just reply with your preferred day (e.g. "reschedule to Monday")${callNumber ? `, or contact HR: ${callNumber}` : ''}.`;
+}
+
+function rescheduleDayFull(requestedStr, nextStr) {
+  return `${requestedStr} is already fully booked, so I've scheduled you for the next available day instead - *${nextStr}*.`;
+}
+
+function rescheduleNoApplication() {
+  return `I couldn't find an interview on file for you to reschedule. Reply "1" to apply and I'll book you a new interview date.`;
+}
+
+// A real question (e.g. "minimum age to apply?") the bot has no verified
+// answer for - forwarded to HR instead of being mistaken for an apply request.
+function questionForwardedToHr(extra) {
+  return `Thank you for your question. 🙏 I've passed it to our HR team and someone will reply to you here shortly.${extra ? `\n\n${extra}` : ''}`;
 }
 
 function rescheduleSundayClosed() {
@@ -341,7 +416,10 @@ function officeTimings(knowledge) {
   const rows = officeRoleRows(knowledge);
   const hoursSet = new Set(rows.map((r) => r.workingHours));
   if (hoursSet.size <= 1) {
-    return `Our working hours: ${knowledge.workingHours}.\n\n${menuFooter()}`;
+    // The one value every office/position actually shares - NOT the
+    // company-wide default, which may differ from what HR saved per office.
+    const [only] = hoursSet;
+    return `Our working hours: ${only || knowledge.workingHours}.\n\n${menuFooter()}`;
   }
   const lines = rows.map((r) => `${r.city} - ${r.title}: ${r.workingHours}`).join('\n');
   return `Our working hours by office and role:\n${lines}\n\n${menuFooter()}`;
@@ -352,8 +430,9 @@ function basicSalaryAnswer(knowledge) {
   const womenBonus = knowledge.employeeBenefits.womenEmpowerment.match(/\d+%/)?.[0] || '5%';
   const salarySet = new Set(rows.map((r) => r.salary));
   if (salarySet.size <= 1) {
-    const roleNames = (knowledge.openRoles || []).map((r) => r.title).join('/');
-    return `The basic salary for our ${roleNames} role is PKR ${knowledge.basicSalary}. ${knowledge.basicSalaryNote} Female employees also receive an additional ${womenBonus} bonus.\n\n${menuFooter()}`;
+    const roleNames = [...new Set(rows.map((r) => r.title))].join('/');
+    const [only] = salarySet;
+    return `The basic salary for our ${roleNames} role is PKR ${only ?? knowledge.basicSalary}. ${knowledge.basicSalaryNote} Female employees also receive an additional ${womenBonus} bonus.\n\n${menuFooter()}`;
   }
   const lines = rows.map((r) => `${r.city} - ${r.title}: PKR ${r.salary}`).join('\n');
   return `Basic salary by office and role:\n${lines}\n\n${knowledge.basicSalaryNote} Female employees also receive an additional ${womenBonus} bonus.\n\n${menuFooter()}`;
@@ -412,6 +491,8 @@ function askForPendingFieldFirmly(stage) {
 module.exports = {
   mainMenu,
   contactHrAck,
+  loopHandoffToHr,
+  menuOptions,
   welcomeBackPrefix,
   rolesOpenIntro,
   askWhichRole,
@@ -438,11 +519,19 @@ module.exports = {
   reAskEmail,
   reAskCity,
   interviewInvite,
+  previewTemplate,
+  candidateVars,
   DEFAULT_INTERVIEW_INVITE_TEMPLATE,
   rescheduleConfirmed,
   alreadyHasRecentInterview,
   rescheduleSundayClosed,
   rescheduleFirstSaturdayClosed,
+  roleNotOpenInCity,
+  cityNotHiring,
+  pastInterviewOnFile,
+  rescheduleDayFull,
+  rescheduleNoApplication,
+  questionForwardedToHr,
   askWhichOfficeLocation,
   officeLocationDetail,
   interviewResultPending,
@@ -456,4 +545,5 @@ module.exports = {
   alreadyAppliedNudge,
   guideBackToField,
   askForPendingFieldFirmly,
+  PENDING_FIELD_LABELS,
 };

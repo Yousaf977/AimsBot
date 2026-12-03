@@ -95,7 +95,31 @@ const WEEKDAY_NAMES = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', '
 // today's date, which needs the same decline as naming "Sunday" always does.
 function resolveRequestedWeekday(text, fromDate = new Date()) {
   const lower = (text || '').toLowerCase();
-  const targetDay = WEEKDAY_NAMES.findIndex((name) => lower.includes(name));
+  // "I can't come on Monday, please move it to Thursday" names two days - the
+  // one the candidate WANTS is the last one mentioned that isn't negated, not
+  // whichever comes first in the Sunday..Saturday list (a real bug: that
+  // booked Monday, the exact day they said they couldn't make).
+  const NEGATED_BEFORE = /\b(can'?t|cannot|not|no|unable|busy|except|instead of|nahi|nai)\W+(\w+\W+){0,3}$/;
+  let targetDay = -1;
+  let fallbackDay = -1;
+  let bestPos = -1;
+  let fallbackPos = -1;
+  WEEKDAY_NAMES.forEach((name, day) => {
+    const re = new RegExp(`\\b${name}\\b`, 'g');
+    let m;
+    while ((m = re.exec(lower))) {
+      if (m.index > fallbackPos) {
+        fallbackPos = m.index;
+        fallbackDay = day;
+      }
+      const before = lower.slice(Math.max(0, m.index - 40), m.index);
+      if (!NEGATED_BEFORE.test(before) && m.index > bestPos) {
+        bestPos = m.index;
+        targetDay = day;
+      }
+    }
+  });
+  if (targetDay === -1) targetDay = fallbackDay;
   if (targetDay === -1) return null;
 
   const target = new Date(fromDate);

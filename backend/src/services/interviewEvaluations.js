@@ -14,11 +14,10 @@
 // genuinely conducting a second interview) - it is NOT required that a
 // different person does the 2nd interview. This service layer only
 // validates the interviewer NAME is one of INTERVIEWER_OPTIONS wherever
-// it's written; it does not itself restrict which slot a given name may
-// occupy.
+// it's written (now any trimmed name, see saveEvaluation); it does not
+// itself restrict which slot a given name may occupy.
 
 const { db } = require('../db');
-const { INTERVIEWER_OPTIONS } = require('./cvSubmissions');
 const { ALL_COLUMNS, RECOMMENDATION_OPTIONS, snakeToCamel, camelToSnake } = require('./interviewEvaluationFields');
 
 function rowToEvaluation(row) {
@@ -44,10 +43,18 @@ function listEvaluatedCvSubmissionIds() {
 
 // patch: a subset of ALL_COLUMNS' camelCase names -> new value. Unknown keys
 // are ignored (same lenient-whole-shape-PATCH pattern as cvSubmissions.js).
-// firstInterviewer/secondInterviewer must be one of INTERVIEWER_OPTIONS;
+// firstInterviewer/secondInterviewer may be any name (the form's "Custom..."
+// option, and offices with no fixed list, e.g. Lahore/Faisalabad) - only
+// trimmed, non-empty and at most MAX_INTERVIEWER_NAME_LENGTH chars;
 // recommendation must be one of RECOMMENDATION_OPTIONS. Weightage/remarks
 // are free text - the real paper form's own scoring notation is loose
 // (a mix of numbers and short notes), not worth over-constraining here.
+//
+// Optional optimistic concurrency: if patch.expectedUpdatedAt is given and
+// the stored row's updated_at differs (another interviewer saved since this
+// form loaded), nothing is written and an error with .status = 409 is thrown.
+const MAX_INTERVIEWER_NAME_LENGTH = 80;
+
 function saveEvaluation(cvSubmissionId, patch) {
   const submission = db.prepare('SELECT id FROM cv_submissions WHERE id = ?').get(cvSubmissionId);
   if (!submission) throw new Error('Candidate not found.');
@@ -57,18 +64,32 @@ function saveEvaluation(cvSubmissionId, patch) {
   for (const [field, rawValue] of Object.entries(patch || {})) {
     const col = camelToSnake(field);
     if (!ALL_COLUMNS.includes(col)) continue;
-    const value = rawValue === '' || rawValue == null ? null : String(rawValue);
-    if ((field === 'firstInterviewer' || field === 'secondInterviewer') && value !== null && !INTERVIEWER_OPTIONS.includes(value)) {
-      throw new Error(`${field} must be one of: ${INTERVIEWER_OPTIONS.join(', ')}.`);
+    let value = rawValue === '' || rawValue == null ? null : String(rawValue);
+    // Validated on the COLUMN, so a snake_case body key can't skip the check.
+    if (col === 'first_interviewer' || col === 'second_interviewer') {
+      if (value !== null) {
+        value = value.trim();
+        if (!value) throw new Error(`${snakeToCamel(col)} must not be blank.`);
+        if (value.length > MAX_INTERVIEWER_NAME_LENGTH) {
+          throw new Error(`${snakeToCamel(col)} must be at most ${MAX_INTERVIEWER_NAME_LENGTH} characters.`);
+        }
+      }
     }
-    if (field === 'recommendation' && value !== null && !RECOMMENDATION_OPTIONS.includes(value)) {
+    if (col === 'recommendation' && value !== null && !RECOMMENDATION_OPTIONS.includes(value)) {
       throw new Error(`recommendation must be one of: ${RECOMMENDATION_OPTIONS.join(', ')}.`);
     }
+    if (setClauses.includes(`${col} = ?`)) continue; // camel + snake key for the same column
     setClauses.push(`${col} = ?`);
     params.push(value);
   }
 
-  const existing = db.prepare('SELECT id FROM interview_evaluations WHERE cv_submission_id = ?').get(cvSubmissionId);
+  const existing = db.prepare('SELECT id, updated_at FROM interview_evaluations WHERE cv_submission_id = ?').get(cvSubmissionId);
+  const expected = patch && patch.expectedUpdatedAt;
+  if (expected !== undefined && expected !== null && expected !== '' && (existing ? existing.updated_at : null) !== Number(expected)) {
+    const err = new Error('This evaluation was changed by someone else since you opened it. Reload and try again.');
+    err.status = 409;
+    throw err;
+  }
   if (existing) {
     if (setClauses.length > 0) {
       db.prepare(`UPDATE interview_evaluations SET ${setClauses.join(', ')}, updated_at = ? WHERE cv_submission_id = ?`).run(
@@ -93,4 +114,5 @@ module.exports = {
   saveEvaluation,
   listEvaluatedCvSubmissionIds,
   RECOMMENDATION_OPTIONS,
+  MAX_INTERVIEWER_NAME_LENGTH,
 };

@@ -62,8 +62,15 @@ function save(conversation) {
   db.prepare(
     `UPDATE conversations
      SET channel = ?, office = ?, stage = ?, data = ?, application_completed = ?, completed_city = ?,
-         human_takeover = ?, escalation_pending = ?, unread = ?, inbound_phone_number_id = ?, last_active_at = ?
+         human_takeover = CASE WHEN ? = 1 THEN 1 ELSE human_takeover END,
+         escalation_pending = CASE WHEN ? = 1 THEN 1 ELSE escalation_pending END,
+         unread = ?, inbound_phone_number_id = ?, last_active_at = ?
      WHERE contact_id = ?`
+  // The bot only ever turns human_takeover / escalation_pending ON. Turning
+  // them off is HR's job (inbox toggle / an HR reply), done with direct
+  // UPDATEs - so a save from a bot reply that was already in flight must
+  // never overwrite HR switching the bot off (or clearing an escalation)
+  // with the stale value it loaded earlier.
   ).run(
     conversation.channel,
     conversation.office,

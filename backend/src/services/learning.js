@@ -24,6 +24,30 @@ function logUnanswered({ channel, contactId, question }) {
   ).run(now, channel, contactId || null, trimmed, now);
 }
 
+// Learning from HR's own replies: when HR answers a chat manually, the most
+// recent still-open question that candidate asked (last 7 days) gets HR's
+// reply attached as its suggested answer. It is NOT taught automatically -
+// a reply may be personal ("your interview is tomorrow") - HR approves it
+// in the Learning Center with one click.
+const SUGGESTION_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
+
+function attachHrReplyAsSuggestion(contactId, answer, by) {
+  if (!contactId || !answer || !answer.trim()) return;
+  const row = db
+    .prepare(
+      `SELECT id FROM unanswered_questions
+       WHERE contact_id = ? AND status = 'open' AND (suggested_answer IS NULL OR suggested_answer = '') AND ts >= ?
+       ORDER BY id DESC LIMIT 1`
+    )
+    .get(contactId, Date.now() - SUGGESTION_WINDOW_MS);
+  if (!row) return;
+  db.prepare('UPDATE unanswered_questions SET suggested_answer = ?, suggested_by = ? WHERE id = ?').run(
+    answer.trim().slice(0, MAX_QUESTION_LENGTH),
+    by || null,
+    row.id
+  );
+}
+
 function listUnanswered({ status = 'open' } = {}) {
   return db
     .prepare('SELECT * FROM unanswered_questions WHERE status = ? ORDER BY id DESC')
@@ -57,4 +81,4 @@ function deleteFaq(id) {
   db.prepare('DELETE FROM custom_faqs WHERE id = ?').run(id);
 }
 
-module.exports = { logUnanswered, listUnanswered, dismissUnanswered, resolveUnanswered, listFaqs, addFaq, deleteFaq };
+module.exports = { logUnanswered, attachHrReplyAsSuggestion, listUnanswered, dismissUnanswered, resolveUnanswered, listFaqs, addFaq, deleteFaq };

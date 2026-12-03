@@ -335,10 +335,11 @@ async function recordCallOutcome(candidateId, { outcome, notes, requestedDateTim
   // against `leads` from this file.
   const pipelineStage = PIPELINE_STAGE_FOR_OUTCOME[outcome];
   if (pipelineStage) {
-    // Fire-and-forget from this function's perspective - setInterviewOutcome
+    // Fire-and-forget from this function's perspective - mergeInterviewOutcome
     // already best-effort re-syncs to the Sheet and never throws on a Sheets
-    // hiccup, matching every other call site of it in this app.
-    leadsService.setInterviewOutcome(candidateId, pipelineStage).catch((err) => {
+    // hiccup. MERGED into the multi-select outcome list (not a replace), so
+    // a call result never wipes outcomes HR set by hand.
+    leadsService.mergeInterviewOutcome(candidateId, { add: [pipelineStage] }).catch((err) => {
       console.error(`[voiceCalls] Failed to bridge call outcome into interview_outcome for lead ${candidateId}:`, err.message);
     });
   }

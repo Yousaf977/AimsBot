@@ -168,12 +168,16 @@ test('PUT .../:id saves criterion weightage/remarks and the recommendation, reje
   assert.equal(evaluation.jobKnowledgeFirstRemarks, 'Solid experience');
   assert.equal(evaluation.recommendation, 'Hire');
 
-  const badInterviewer = await fetch(`${baseUrl}/api/admin/interview-evaluations/${id}`, {
-    method: 'PUT',
-    headers: { 'Content-Type': 'application/json', ...authHeader('faisalabad_hr', 'fsd-pass-123') },
-    body: JSON.stringify({ firstInterviewer: 'Not A Real Interviewer' }),
-  });
-  assert.equal(badInterviewer.status, 400);
+  // Blank (whitespace-only) and over-long interviewer names are rejected -
+  // also via the snake_case key, which used to skip the check.
+  for (const body of [{ firstInterviewer: '   ' }, { secondInterviewer: 'x'.repeat(81) }, { first_interviewer: '  ' }]) {
+    const badInterviewer = await fetch(`${baseUrl}/api/admin/interview-evaluations/${id}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', ...authHeader('faisalabad_hr', 'fsd-pass-123') },
+      body: JSON.stringify(body),
+    });
+    assert.equal(badInterviewer.status, 400, JSON.stringify(body));
+  }
 
   const badRecommendation = await fetch(`${baseUrl}/api/admin/interview-evaluations/${id}`, {
     method: 'PUT',
@@ -181,6 +185,39 @@ test('PUT .../:id saves criterion weightage/remarks and the recommendation, reje
     body: JSON.stringify({ recommendation: 'Maybe' }),
   });
   assert.equal(badRecommendation.status, 400);
+});
+
+test('PUT .../:id accepts a custom interviewer name (trimmed) - e.g. Lahore HR, which has no fixed interviewer list', async () => {
+  const id = await createCandidate({ name: 'Custom Interviewer', city: 'Lahore' });
+  const res = await fetch(`${baseUrl}/api/admin/interview-evaluations/${id}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json', ...authHeader('lahore_hr', 'lhr-pass-123') },
+    body: JSON.stringify({ firstInterviewer: '  Sana Lahore HR  ', recommendation: 'Hire' }),
+  });
+  assert.equal(res.status, 200);
+  const { evaluation } = await res.json();
+  assert.equal(evaluation.firstInterviewer, 'Sana Lahore HR');
+});
+
+test('PUT .../:id with a stale expectedUpdatedAt returns 409 and writes nothing', async () => {
+  const id = await createCandidate({ name: 'Concurrent Save', city: 'Faisalabad' });
+  const put = (body) =>
+    fetch(`${baseUrl}/api/admin/interview-evaluations/${id}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', ...authHeader('faisalabad_hr', 'fsd-pass-123') },
+      body: JSON.stringify(body),
+    });
+  const first = await (await put({ firstInterviewer: 'Abdul Samad', recommendation: 'Hire' })).json();
+  const loadedAt = first.evaluation.updatedAt;
+
+  await new Promise((r) => setTimeout(r, 5));
+  const other = await put({ secondInterviewer: 'Kinza Batool', expectedUpdatedAt: loadedAt });
+  assert.equal(other.status, 200);
+
+  const stale = await put({ recommendation: null, expectedUpdatedAt: loadedAt });
+  assert.equal(stale.status, 409);
+  const after = await (await fetch(`${baseUrl}/api/admin/interview-evaluations/${id}`, { headers: authHeader('faisalabad_hr', 'fsd-pass-123') })).json();
+  assert.equal(after.evaluation.recommendation, 'Hire');
 });
 
 test('PUT .../:id 404s cross-office rather than saving into a Lahore HR account\'s reach', async () => {

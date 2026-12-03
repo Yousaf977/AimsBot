@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useState } from 'react';
+import { Fragment, useEffect, useRef, useState } from 'react';
 import { apiFetch, apiDownload, saveBlob } from '../api.js';
 import { formatDateTime as formatDate } from '../timeFormat.js';
 import Icon from './Icon.jsx';
@@ -115,7 +115,9 @@ export default function TardyReport({ session }) {
   const [summary, setSummary] = useState([]);
   const [syncRuns, setSyncRuns] = useState([]);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState(null);
+  const [error, setError] = useState(null); // summary load failure only
+  const [actionError, setActionError] = useState(null); // edit/download failures - don't hide the table
+  const loadSeqRef = useRef(0);
   const [downloading, setDownloading] = useState(false);
   const [deletingAll, setDeletingAll] = useState(false);
   const [editingKey, setEditingKey] = useState(null);
@@ -168,7 +170,7 @@ export default function TardyReport({ session }) {
       );
       setMpEmployeeId('');
       loadManagementPersonnel();
-      load(); // the summary table's totals for this employee change immediately too
+      load(true); // the summary table's totals for this employee change immediately too
     } catch (err) {
       setMpError(err.message);
     } finally {
@@ -181,7 +183,7 @@ export default function TardyReport({ session }) {
     try {
       await apiFetch('/admin/tardy/management-personnel', { method: 'DELETE', body: JSON.stringify({ office, employeeId }) });
       loadManagementPersonnel();
-      load();
+      load(true);
     } catch (err) {
       setMpError(err.message);
     }
@@ -251,7 +253,7 @@ export default function TardyReport({ session }) {
       setAsCheckOut('');
       setAsNewShift(false);
       loadAdminStaffRecords();
-      load(); // the summary table's totals for this employee change immediately too
+      load(true); // the summary table's totals for this employee change immediately too
     } catch (err) {
       setAsError(err.message);
     } finally {
@@ -264,7 +266,7 @@ export default function TardyReport({ session }) {
     try {
       await apiFetch('/admin/tardy/admin-staff', { method: 'DELETE', body: JSON.stringify({ office, employeeId, workDate }) });
       loadAdminStaffRecords();
-      load();
+      load(true);
     } catch (err) {
       setAsError(err.message);
     }
@@ -320,7 +322,7 @@ export default function TardyReport({ session }) {
       setDoGraceTime('');
       setDoReason('');
       loadDayOverrides();
-      load(); // any affected employees' totals for that day change immediately
+      load(true); // any affected employees' totals for that day change immediately
     } catch (err) {
       setDoError(err.message);
     } finally {
@@ -333,7 +335,7 @@ export default function TardyReport({ session }) {
     try {
       await apiFetch('/admin/tardy/day-overrides', { method: 'DELETE', body: JSON.stringify({ office, workDate }) });
       loadDayOverrides();
-      load();
+      load(true);
     } catch (err) {
       setDoError(err.message);
     }
@@ -372,7 +374,7 @@ export default function TardyReport({ session }) {
       setHDate('');
       setHReason('');
       loadHolidays();
-      load(); // every office's affected employees' totals for that day change immediately
+      load(true); // every office's affected employees' totals for that day change immediately
     } catch (err) {
       setHError(err.message);
     } finally {
@@ -385,30 +387,37 @@ export default function TardyReport({ session }) {
     try {
       await apiFetch('/admin/tardy/holidays', { method: 'DELETE', body: JSON.stringify({ workDate }) });
       loadHolidays();
-      load();
+      load(true);
     } catch (err) {
       setHError(err.message);
     }
   }
 
-  function load() {
-    setLoading(true);
-    setError(null);
+  // background=true (post-edit refresh) keeps the table mounted so other
+  // rows' in-progress inputs survive. Only the newest request is applied.
+  function load(background = false) {
+    const reqId = ++loadSeqRef.current;
+    if (!background) {
+      setLoading(true);
+      setError(null);
+      setActionError(null);
+    }
     const query = `?${selectionQuery}${hasOfficeChoice && city ? `&city=${encodeURIComponent(city)}` : ''}`;
     Promise.all([
       apiFetch(`/admin/tardy/summary${query}`),
       apiFetch(`/admin/tardy/sync-health${hasOfficeChoice && city ? `?city=${encodeURIComponent(city)}` : ''}`),
     ])
       .then(([summaryData, healthData]) => {
+        if (reqId !== loadSeqRef.current) return;
         setSummary(summaryData.summary);
         setSyncRuns(healthData.runs);
       })
-      .catch((err) => setError(err.message))
-      .finally(() => setLoading(false));
+      .catch((err) => reqId === loadSeqRef.current && (background ? setActionError : setError)(err.message))
+      .finally(() => reqId === loadSeqRef.current && setLoading(false));
   }
 
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  useEffect(load, [city, months.join(','), rangeActive ? `${rangeFrom}|${rangeTo}` : '']); // stable string dep - `months` is a new array reference every render
+  useEffect(() => load(), [city, months.join(','), rangeActive ? `${rangeFrom}|${rangeTo}` : '']); // stable string dep - `months` is a new array reference every render
 
   // Removes one month from the selection - per explicit instruction, a
   // double-click on the chip does this (a single click on its own "x" also
@@ -421,13 +430,13 @@ export default function TardyReport({ session }) {
 
   async function handleDownload() {
     setDownloading(true);
-    setError(null);
+    setActionError(null);
     try {
       const query = `?${selectionQuery}${hasOfficeChoice && city ? `&city=${encodeURIComponent(city)}` : ''}`;
       const { blob, filename } = await apiDownload(`/admin/tardy/export${query}`);
       saveBlob(blob, filename);
     } catch (err) {
-      setError(err.message);
+      setActionError(err.message);
     } finally {
       setDownloading(false);
     }
@@ -447,13 +456,13 @@ export default function TardyReport({ session }) {
     )
       return;
     setDeletingAll(true);
-    setError(null);
+    setActionError(null);
     try {
       const query = `?${selectionQuery}${hasOfficeChoice && city ? `&city=${encodeURIComponent(city)}` : ''}`;
       await apiFetch(`/admin/tardy/records/all${query}`, { method: 'DELETE' });
-      load();
+      load(true);
     } catch (err) {
-      setError(err.message);
+      setActionError(err.message);
     } finally {
       setDeletingAll(false);
     }
@@ -472,28 +481,28 @@ export default function TardyReport({ session }) {
   // constraint, same reason (there's no single unambiguous month to attach
   // it to otherwise).
   async function savePointsOverride(row, newPoints) {
-    setError(null);
+    setActionError(null);
     try {
       await apiFetch('/admin/tardy/points-overrides', {
         method: 'POST',
         body: JSON.stringify({ office: row.office, employeeId: row.employeeId, month: editMonth, overridePoints: newPoints }),
       });
-      load();
+      load(true);
     } catch (err) {
-      setError(err.message);
+      setActionError(err.message);
     }
   }
 
   async function clearPointsOverride(row) {
-    setError(null);
+    setActionError(null);
     try {
       await apiFetch('/admin/tardy/points-overrides', {
         method: 'DELETE',
         body: JSON.stringify({ office: row.office, employeeId: row.employeeId, month: editMonth }),
       });
-      load();
+      load(true);
     } catch (err) {
-      setError(err.message);
+      setActionError(err.message);
     }
   }
 
@@ -502,28 +511,28 @@ export default function TardyReport({ session }) {
   // individually approved), right in the expanded late-days list, instead
   // of overriding the whole month's total.
   async function saveDailyPointsOverride(row, workDate, newPoints) {
-    setError(null);
+    setActionError(null);
     try {
       await apiFetch('/admin/tardy/daily-points-overrides', {
         method: 'POST',
         body: JSON.stringify({ office: row.office, employeeId: row.employeeId, workDate, overridePoints: newPoints }),
       });
-      load();
+      load(true);
     } catch (err) {
-      setError(err.message);
+      setActionError(err.message);
     }
   }
 
   async function clearDailyPointsOverride(row, workDate) {
-    setError(null);
+    setActionError(null);
     try {
       await apiFetch('/admin/tardy/daily-points-overrides', {
         method: 'DELETE',
         body: JSON.stringify({ office: row.office, employeeId: row.employeeId, workDate }),
       });
-      load();
+      load(true);
     } catch (err) {
-      setError(err.message);
+      setActionError(err.message);
     }
   }
 
@@ -531,15 +540,15 @@ export default function TardyReport({ session }) {
   // is one of DAY_CLASSIFICATIONS' keys above, or '' to clear it back to
   // unclassified. Purely descriptive - never touches points/minutesLate.
   async function setDayClassification(row, workDate, classification) {
-    setError(null);
+    setActionError(null);
     try {
       await apiFetch('/admin/tardy/day-classification', {
         method: 'PATCH',
         body: JSON.stringify({ office: row.office, employeeId: row.employeeId, workDate, classification: classification || null }),
       });
-      load();
+      load(true);
     } catch (err) {
-      setError(err.message);
+      setActionError(err.message);
     }
   }
 
@@ -555,9 +564,9 @@ export default function TardyReport({ session }) {
         body: JSON.stringify({ office: row.office, employeeId: row.employeeId, month: editMonth, flagged: editFlagged, notes: editNotes }),
       });
       setEditingKey(null);
-      load();
+      load(true);
     } catch (err) {
-      setError(err.message);
+      setActionError(err.message);
     } finally {
       setSavingFlag(false);
     }
@@ -581,9 +590,9 @@ export default function TardyReport({ session }) {
         method: 'DELETE',
         body: JSON.stringify({ office: row.office, employeeId: row.employeeId, month: selectionBody }),
       });
-      load();
+      load(true);
     } catch (err) {
-      setError(err.message);
+      setActionError(err.message);
     }
   }
 
@@ -961,6 +970,12 @@ export default function TardyReport({ session }) {
 
       {loading && <p className="muted">Loading…</p>}
       {error && <p className="status-line error">{error}</p>}
+      {actionError && (
+        <p className="status-line error">
+          {actionError}{' '}
+          <button className="secondary" onClick={() => setActionError(null)} style={{ padding: '0 6px', fontSize: 11 }}>✕</button>
+        </p>
+      )}
 
       {!loading && !error && (
         <>

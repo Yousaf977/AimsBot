@@ -1,5 +1,6 @@
 const { db } = require('../db');
 const { hashPassword, timingSafeEqualHex } = require('./hrUsers');
+const credentialCache = require('./credentialCache');
 
 // Custom, granular-permission admin logins - see routes/adminAuth.js for how
 // these are authenticated and routes/admin.js for how `permissions`/`offices`
@@ -53,11 +54,22 @@ function rowToUser(row) {
 }
 
 function verifyCredentials(username, password) {
+  // See services/credentialCache.js - avoids a sync scrypt on every poll.
+  const cached = credentialCache.get('admin_users', username, password);
+  if (cached) return structuredClone(cached);
   const row = db.prepare('SELECT * FROM admin_users WHERE username = ?').get(username);
   if (!row) return null;
   const { hash } = hashPassword(password, row.salt);
   if (!timingSafeEqualHex(hash, row.password_hash)) return null;
-  return rowToUser(row);
+  const user = rowToUser(row);
+  credentialCache.set('admin_users', username, password, user);
+  return structuredClone(user);
+}
+
+// Drops any cached login for this row before it is changed or deleted.
+function invalidateCachedLogin(id) {
+  const row = db.prepare('SELECT username FROM admin_users WHERE id = ?').get(id);
+  credentialCache.invalidateUser('admin_users', row ? row.username : null);
 }
 
 function listUsers() {
@@ -69,6 +81,7 @@ function updatePermissions(id, { permissions, offices, canReply, canManageHr, sh
   // toggling restriction back on later always means "from this edit forward,"
   // not some stale timestamp from a previous save.
   const historyCutoff = shareHistory === false ? Date.now() : null;
+  invalidateCachedLogin(id);
   db.prepare(
     'UPDATE admin_users SET permissions = ?, offices = ?, can_reply = ?, can_manage_hr = ?, history_cutoff = ? WHERE id = ?'
   ).run(
@@ -82,11 +95,13 @@ function updatePermissions(id, { permissions, offices, canReply, canManageHr, sh
 }
 
 function resetPassword(id, password) {
+  invalidateCachedLogin(id);
   const { hash, salt } = hashPassword(password);
   db.prepare('UPDATE admin_users SET password_hash = ?, salt = ? WHERE id = ?').run(hash, salt, id);
 }
 
 function deleteUser(id) {
+  invalidateCachedLogin(id);
   db.prepare('DELETE FROM admin_users WHERE id = ?').run(id);
 }
 

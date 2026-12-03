@@ -9,6 +9,7 @@ const { isConfigured: isGoogleConfigured } = require('../services/googleAuth');
 const googleOAuth = require('../services/googleOAuth');
 const companyInfo = require('../services/companyInfo');
 const messages = require('../conversation/messages');
+const messageTemplates = require('../services/messageTemplates');
 const leadsService = require('../services/leads');
 const learning = require('../services/learning');
 const conversationsAdmin = require('../services/conversationsAdmin');
@@ -172,6 +173,9 @@ router.get('/spreadsheet-link', async (req, res) => {
 router.get('/my-office', (req, res) => {
   const city = req.adminRole === 'office' ? req.adminOffice : req.query.city;
   if (!city) return res.status(400).json({ error: 'city is required.' });
+  if (req.adminRole === 'restricted_admin' && !req.adminOffices.includes(city)) {
+    return res.status(403).json({ error: 'You do not have access to this office.' });
+  }
 
   const office = whatsapp.getOfficeByCity(city);
   if (!office) return res.status(404).json({ error: `Unknown office "${city}".` });
@@ -268,7 +272,7 @@ router.get('/interviews/export', requireSection(['interviews', 'leads', 'outcome
     if (Number.isNaN(dateMs)) {
       return res.status(400).json({ error: 'date is not a valid calendar date.' });
     }
-    leads = leadsService.listInterviewsOnDate({ city: scope, dateMs });
+    leads = leadsService.listInterviewsOnDate({ city: scope, dateMs, createdAfter: req.adminHistoryCutoff });
   } else if (filter === 'unscheduled') {
     // Deduped to one row per real candidate (see services/leads.js
     // listUniqueCandidates) - the same list the Interview Outcomes tab shows.
@@ -292,17 +296,28 @@ router.get('/interviews/export', requireSection(['interviews', 'leads', 'outcome
   res.send(Buffer.from(buffer));
 });
 
+// Shared office + history-cutoff check for the PATCH /leads/:id/* routes
+// below: HR only their own office, a restricted_admin any of its offices,
+// and an account with a history cutoff never touches a lead created before
+// it. Sends the 404 itself and returns null when the caller can't touch it.
+function findTouchableLead(req, res) {
+  const lead = db.prepare('SELECT living_city, created_at FROM leads WHERE id = ?').get(req.params.id);
+  const allowed =
+    lead &&
+    !(req.adminRole === 'office' && lead.living_city !== req.adminOffice) &&
+    !(req.adminRole === 'restricted_admin' && !req.adminOffices.includes(lead.living_city)) &&
+    !(req.adminHistoryCutoff && lead.created_at < req.adminHistoryCutoff);
+  if (!allowed) {
+    res.status(404).json({ error: 'Lead not found.' });
+    return null;
+  }
+  return lead;
+}
+
 router.patch('/leads/:id/interview-done', requireSection('interviews'), (req, res) => {
-  const lead = db.prepare('SELECT living_city FROM leads WHERE id = ?').get(req.params.id);
-  if (!lead) return res.status(404).json({ error: 'Lead not found.' });
   // HR can only toggle their own office's candidates - admin can toggle any -
   // a restricted_admin can toggle any candidate in ANY of their permitted offices.
-  if (req.adminRole === 'office' && lead.living_city !== req.adminOffice) {
-    return res.status(404).json({ error: 'Lead not found.' });
-  }
-  if (req.adminRole === 'restricted_admin' && !req.adminOffices.includes(lead.living_city)) {
-    return res.status(404).json({ error: 'Lead not found.' });
-  }
+  if (!findTouchableLead(req, res)) return;
   leadsService.setInterviewDone(req.params.id, !!req.body?.done);
   res.json({ ok: true });
 });
@@ -313,9 +328,26 @@ router.patch('/leads/:id/interview-done', requireSection('interviews'), (req, re
 // 'interviews'/'leads'/'outcomeTracker' is enough to use it, so an account
 // granted only the narrow Interview Outcomes tab doesn't get a silent 403
 // the moment they touch the exact same dropdown Leads/Scheduled Interviews
-// already expose. `outcomes` is an array of valid outcome codes, or null.
-// Multiple outcomes are stored as a JSON array for multi-select support.
+// already expose. Multiple outcomes are stored as a JSON array.
+//
+// Two body shapes:
+//   { add: [codes], remove: [codes] } - preferred; merged server-side into
+//     the CURRENT stored array (see leads.mergeInterviewOutcome), so two HR
+//     users editing the same lead at once never drop each other's outcomes.
+//   { outcomes: [codes] | code | null } - legacy whole-array replace.
+// Both respond { ok: true, outcomes: [resulting codes] }.
 router.patch('/leads/:id/interview-outcome', requireSection(['interviews', 'leads', 'outcomeTracker']), async (req, res) => {
+  const { add, remove } = req.body || {};
+  if (add !== undefined || remove !== undefined) {
+    const lists = [add ?? [], remove ?? []];
+    if (!lists.every((l) => Array.isArray(l) && l.every((o) => leadsService.VALID_OUTCOMES.includes(o)))) {
+      return res.status(400).json({ error: `add/remove must be arrays of: ${leadsService.VALID_OUTCOMES.join(', ')}.` });
+    }
+    if (!findTouchableLead(req, res)) return;
+    const merged = await leadsService.mergeInterviewOutcome(req.params.id, { add: lists[0], remove: lists[1] });
+    return res.json({ ok: true, outcomes: merged });
+  }
+
   const outcomes = req.body?.outcomes ?? null;
 
   // Accept both legacy single-outcome format and new array format
@@ -337,17 +369,10 @@ router.patch('/leads/:id/interview-outcome', requireSection(['interviews', 'lead
     }
   }
 
-  const lead = db.prepare('SELECT living_city FROM leads WHERE id = ?').get(req.params.id);
-  if (!lead) return res.status(404).json({ error: 'Lead not found.' });
-  if (req.adminRole === 'office' && lead.living_city !== req.adminOffice) {
-    return res.status(404).json({ error: 'Lead not found.' });
-  }
-  if (req.adminRole === 'restricted_admin' && !req.adminOffices.includes(lead.living_city)) {
-    return res.status(404).json({ error: 'Lead not found.' });
-  }
+  if (!findTouchableLead(req, res)) return;
 
-  await leadsService.setInterviewOutcome(req.params.id, outcomes);
-  res.json({ ok: true });
+  const stored = await leadsService.setInterviewOutcome(req.params.id, outcomes);
+  res.json({ ok: true, outcomes: stored });
 });
 
 // HR's free-text remark (see services/leads.js setHrRemark's comment) - same
@@ -362,14 +387,7 @@ router.patch('/leads/:id/remark', requireSection(['interviews', 'leads', 'outcom
     return res.status(400).json({ error: 'remark must be 500 characters or fewer.' });
   }
 
-  const lead = db.prepare('SELECT living_city FROM leads WHERE id = ?').get(req.params.id);
-  if (!lead) return res.status(404).json({ error: 'Lead not found.' });
-  if (req.adminRole === 'office' && lead.living_city !== req.adminOffice) {
-    return res.status(404).json({ error: 'Lead not found.' });
-  }
-  if (req.adminRole === 'restricted_admin' && !req.adminOffices.includes(lead.living_city)) {
-    return res.status(404).json({ error: 'Lead not found.' });
-  }
+  if (!findTouchableLead(req, res)) return;
 
   leadsService.setHrRemark(req.params.id, remark);
   res.json({ ok: true });
@@ -895,11 +913,14 @@ router.get('/conversations', requireSection('conversations'), (req, res) => {
   res.json({ conversations: conversationsAdmin.listConversations(office, { createdAfter: req.adminHistoryCutoff }) });
 });
 
+// ?markRead=0 = background poll of an open thread: read without clearing
+// the shared unread flag (omit it on the explicit open of a chat).
 router.get('/conversations/:contactId/messages', requireSection('conversations'), (req, res) => {
   const office = resolveOfficeFor(req, res);
   if (!office) return;
   try {
-    res.json({ messages: conversationsAdmin.getThread(req.params.contactId, office, 300, req.adminHistoryCutoff) });
+    const markRead = req.query.markRead !== '0' && req.query.markRead !== 'false';
+    res.json({ messages: conversationsAdmin.getThread(req.params.contactId, office, 300, req.adminHistoryCutoff, { markRead }) });
   } catch (err) {
     res.status(404).json({ error: err.message });
   }
@@ -1256,7 +1277,9 @@ router.get('/social-chats/:contactId/messages', requireSection('socialchats'), (
   const { ok, scope } = resolveOfficeScopeFor(req, res);
   if (!ok) return;
   try {
-    res.json({ messages: conversationsAdmin.getSocialThread(req.params.contactId, scope, 300, req.adminHistoryCutoff) });
+    // Same ?markRead=0 poll flag as /conversations/:contactId/messages.
+    const markRead = req.query.markRead !== '0' && req.query.markRead !== 'false';
+    res.json({ messages: conversationsAdmin.getSocialThread(req.params.contactId, scope, 300, req.adminHistoryCutoff, { markRead }) });
   } catch (err) {
     res.status(404).json({ error: err.message });
   }
@@ -1424,6 +1447,7 @@ router.delete('/offices/:city/secondary-numbers/:phoneNumberId', requireAdmin, (
 // rather than derived from the office row, since a secondary number's
 // credentials/WABA live in office_secondary_numbers, not offices.
 router.post('/offices/:city/secondary-numbers/:phoneNumberId/test', requireAdminSection('meta'), async (req, res) => {
+  if (!assertOfficeAllowed(req, res)) return;
   const secondary = whatsapp.getSecondaryNumber(req.params.phoneNumberId);
   if (!secondary || secondary.office !== req.params.city) {
     return res.status(404).json({ error: 'Secondary number not found for this office.' });
@@ -1433,6 +1457,7 @@ router.post('/offices/:city/secondary-numbers/:phoneNumberId/test', requireAdmin
 });
 
 router.post('/offices/:city/secondary-numbers/:phoneNumberId/subscribe-waba', requireAdminSection('meta'), async (req, res) => {
+  if (!assertOfficeAllowed(req, res)) return;
   const secondary = whatsapp.getSecondaryNumber(req.params.phoneNumberId);
   if (!secondary || secondary.office !== req.params.city) {
     return res.status(404).json({ error: 'Secondary number not found for this office.' });
@@ -1442,6 +1467,7 @@ router.post('/offices/:city/secondary-numbers/:phoneNumberId/subscribe-waba', re
 });
 
 router.get('/offices/:city/secondary-numbers/:phoneNumberId/waba-subscriptions', requireAdminSection('meta'), async (req, res) => {
+  if (!assertOfficeAllowed(req, res)) return;
   const secondary = whatsapp.getSecondaryNumber(req.params.phoneNumberId);
   if (!secondary || secondary.office !== req.params.city) {
     return res.status(404).json({ error: 'Secondary number not found for this office.' });
@@ -1640,7 +1666,10 @@ router.get('/webhook-settings', requireAdminSection('webhook'), (req, res) => {
 router.put('/webhook-settings', requireAdminSection('webhook'), (req, res) => {
   const { verifyToken } = req.body;
   if (typeof verifyToken === 'string' && verifyToken.trim()) {
-    setConfig('verify_token', verifyToken.trim());
+    // Stored JSON-encoded: getConfig JSON.parses every value, so a raw
+    // numeric-looking token ("123456") would come back as a number and
+    // never === the string Meta sends to the webhook verify check.
+    setConfig('verify_token', JSON.stringify(verifyToken.trim()));
   }
   res.json({ ok: true });
 });
@@ -1795,6 +1824,9 @@ router.post('/google-oauth/select-folder', requireAdminSection('google'), async 
   if (!fileId) return res.status(400).json({ error: 'fileId is required.' });
 
   if (city) {
+    if (req.adminRole === 'restricted_admin' && !req.adminOffices.includes(city)) {
+      return res.status(403).json({ error: 'You do not have access to this office.' });
+    }
     const office = whatsapp.getOfficeByCity(city);
     if (!office) return res.status(404).json({ error: `Unknown office "${city}".` });
     whatsapp.setOfficeDriveFolder(city, fileId);
@@ -1812,9 +1844,39 @@ router.get('/company-info', requireAdminSection('company'), (req, res) => {
   res.json(companyInfo.getKnowledge());
 });
 
+function actorName(req) {
+  return req.adminUsername || (req.adminRole === 'admin' ? 'Admin' : null);
+}
+
 router.put('/company-info', requireAdminSection('company'), (req, res) => {
-  const updated = companyInfo.updateKnowledge(req.body || {});
-  res.json(updated);
+  const body = req.body || {};
+  if (body.openRoles !== undefined) {
+    if (!Array.isArray(body.openRoles) || body.openRoles.length === 0) {
+      return res.status(400).json({ error: 'At least one open position is required.' });
+    }
+    const titles = body.openRoles.map((r) => String(r?.title || '').trim());
+    if (titles.some((t) => !t)) return res.status(400).json({ error: 'Every position needs a job title.' });
+    const lower = titles.map((t) => t.toLowerCase());
+    if (new Set(lower).size !== lower.length) {
+      return res.status(400).json({ error: 'Two positions have the same job title - each position title must be unique.' });
+    }
+  }
+  if (body.basicSalary !== undefined && !(Number(body.basicSalary) >= 0)) {
+    return res.status(400).json({ error: 'Default basic salary must be a number.' });
+  }
+  try {
+    const { knowledge, roleRenames } = companyInfo.updateKnowledgeDetailed(body, {
+      updatedBy: actorName(req),
+      expectedVersion: body._version,
+    });
+    for (const [oldTitle, newTitle] of Object.entries(roleRenames)) {
+      messageTemplates.renameRole(oldTitle, newTitle);
+    }
+    res.json(knowledge);
+  } catch (err) {
+    if (err.status === 409) return res.status(409).json({ error: err.message, current: err.current });
+    throw err;
+  }
 });
 
 // --- D2. Message Templates - the exact wording the bot sends for the
@@ -1823,24 +1885,94 @@ router.put('/company-info', requireAdminSection('company'), (req, res) => {
 // 'interview_invite_template' holds the admin's custom version; unset means
 // "use the built-in default", which is also what a candidate sees before
 // anyone has ever customized it.
-router.get('/message-templates/interview-invite', requireAdminSection('templates'), (req, res) => {
+// Scoped templates (per office x per position). See
+// services/messageTemplates.js for the most-specific-wins rule.
+
+// Everything the editor needs in one call: template definitions (label,
+// default text, placeholders), every saved custom version, and the current
+// offices/positions to scope by.
+router.get('/message-templates', requireAdminSection('templates'), (req, res) => {
+  const k = companyInfo.getKnowledge();
   res.json({
-    template: getConfig('interview_invite_template', null),
+    templates: messageTemplates.definitions(),
+    overrides: messageTemplates.listOverrides(),
+    cities: Object.keys(k.offices || {}),
+    roles: (k.openRoles || []).map((r) => r.title),
+  });
+});
+
+// Live preview with a sample candidate, using the real Company Info values
+// for the chosen office/position - so HR sees exactly what will be sent.
+router.post('/message-templates/preview', requireAdminSection('templates'), (req, res) => {
+  const { key, city, role, body } = req.body || {};
+  if (!messageTemplates.isKnownKey(key)) return res.status(400).json({ error: 'Unknown template.' });
+  const k = companyInfo.getKnowledge();
+  const previewCity = city && city !== '*' && k.offices[city] ? city : Object.keys(k.offices)[0];
+  const previewRole = role && role !== '*' ? role : k.openRoles?.[0]?.title || 'Business Sales Executive';
+  const text = messages.previewTemplate(key, {
+    knowledge: k,
+    city: previewCity,
+    role: previewRole,
+    body: typeof body === 'string' ? body : null,
+  });
+  res.json({ text, city: previewCity, role: previewRole });
+});
+
+router.put('/message-templates/:key', requireAdminSection('templates'), (req, res, next) => {
+  if (req.params.key === 'interview-invite') return next(); // legacy route below
+  const { city, role, body, expectedUpdatedAt } = req.body || {};
+  try {
+    const saved = messageTemplates.saveOverride({
+      key: req.params.key,
+      city,
+      role,
+      body,
+      expectedUpdatedAt,
+      updatedBy: actorName(req),
+    });
+    res.json({ ok: true, override: saved });
+  } catch (err) {
+    if (err instanceof messageTemplates.TemplateError) {
+      return res.status(err.status).json({ error: err.message, current: err.current || null });
+    }
+    throw err;
+  }
+});
+
+router.delete('/message-templates/:key', requireAdminSection('templates'), (req, res) => {
+  const { city, role } = req.query;
+  try {
+    messageTemplates.deleteOverride({ key: req.params.key, city, role });
+    res.json({ ok: true });
+  } catch (err) {
+    if (err instanceof messageTemplates.TemplateError) return res.status(err.status).json({ error: err.message });
+    throw err;
+  }
+});
+
+// Legacy single-template endpoints (kept for backward compatibility) - they
+// read/write the "All offices / All positions" Interview Invite.
+router.get('/message-templates/interview-invite', requireAdminSection('templates'), (req, res) => {
+  const global = messageTemplates.getOverride('interview_invite', '*', '*');
+  res.json({
+    template: global ? global.body : getConfig('interview_invite_template', null),
     default: messages.DEFAULT_INTERVIEW_INVITE_TEMPLATE,
-    placeholders: ['name', 'date', 'interviewWindow', 'shiftHours', 'address', 'locationLine', 'website', 'landline', 'callNumber'],
+    placeholders: messageTemplates.TEMPLATE_DEFS.interview_invite.placeholders.map((p) => p.key),
   });
 });
 
 router.put('/message-templates/interview-invite', requireAdminSection('templates'), (req, res) => {
   const { template } = req.body || {};
   if (typeof template !== 'string' || !template.trim()) {
-    // Empty/blank submission means "reset to default" - deleting the config
-    // row (not storing an empty string) so interviewInvite's `|| default`
-    // fallback kicks in exactly as if never customized.
-    db.prepare('DELETE FROM config WHERE key = ?').run('interview_invite_template');
+    messageTemplates.deleteOverride({ key: 'interview_invite', city: '*', role: '*' });
     return res.json({ ok: true, template: null });
   }
-  setConfig('interview_invite_template', template);
+  try {
+    messageTemplates.saveOverride({ key: 'interview_invite', city: '*', role: '*', body: template, updatedBy: actorName(req) });
+  } catch (err) {
+    if (err instanceof messageTemplates.TemplateError) return res.status(err.status).json({ error: err.message });
+    throw err;
+  }
   res.json({ ok: true, template });
 });
 
@@ -1938,8 +2070,22 @@ router.patch('/cv-submissions/:id', requireSection('cvdatabase'), (req, res) => 
   if (!existing || !canTouchCvSubmission(req, existing.city)) {
     return res.status(404).json({ error: 'Submission not found.' });
   }
+  const patch = { ...(req.body || {}) };
+  // Office scoping matches `city` by exact string, so an edited city must be
+  // a real office (normalized to its canonical spelling) - a typo like
+  // "lahore " would otherwise hide the row from every office - and the
+  // caller must be allowed to touch the destination office too.
+  if ('city' in patch) {
+    const wanted = typeof patch.city === 'string' ? patch.city.trim().toLowerCase() : '';
+    const office = db.prepare('SELECT city FROM offices').all().find((o) => o.city.toLowerCase() === wanted);
+    if (!office) return res.status(400).json({ error: 'city must be one of the configured offices.' });
+    if (!canTouchCvSubmission(req, office.city)) {
+      return res.status(403).json({ error: 'You do not have access to this office.' });
+    }
+    patch.city = office.city;
+  }
   try {
-    const updated = cvSubmissions.updateSubmission(Number(req.params.id), req.body || {});
+    const updated = cvSubmissions.updateSubmission(Number(req.params.id), patch);
     res.json({ submission: updated });
   } catch (err) {
     const status = err.message === 'Submission not found.' ? 404 : 400;
@@ -2001,7 +2147,8 @@ router.put('/interview-evaluations/:cvSubmissionId', requireSection('evaluation'
     const evaluation = interviewEvaluations.saveEvaluation(Number(req.params.cvSubmissionId), req.body || {});
     res.json({ evaluation });
   } catch (err) {
-    res.status(400).json({ error: err.message });
+    // 409 = optional expectedUpdatedAt no longer matches (concurrent save).
+    res.status(err.status === 409 ? 409 : 400).json({ error: err.message });
   }
 });
 
@@ -2116,7 +2263,7 @@ router.put('/teams-sync/config', requireAdmin, (req, res) => {
 
 // Live Graph lookups so whoever sets up a channel mapping picks it from a
 // real dropdown instead of typing a Team/Channel GUID by hand.
-router.get('/teams-sync/discover/teams', requireSection('teamsSync'), async (req, res) => {
+router.get('/teams-sync/discover/teams', requireAdminSection('teamsSync'), async (req, res) => {
   try {
     res.json({ teams: await teamsSync.discoverTeams() });
   } catch (err) {
@@ -2124,7 +2271,7 @@ router.get('/teams-sync/discover/teams', requireSection('teamsSync'), async (req
   }
 });
 
-router.get('/teams-sync/discover/channels', requireSection('teamsSync'), async (req, res) => {
+router.get('/teams-sync/discover/channels', requireAdminSection('teamsSync'), async (req, res) => {
   const { teamId } = req.query;
   if (!teamId) return res.status(400).json({ error: 'teamId is required.' });
   try {
@@ -2134,12 +2281,12 @@ router.get('/teams-sync/discover/channels', requireSection('teamsSync'), async (
   }
 });
 
-router.get('/teams-sync/mappings', requireSection('teamsSync'), (req, res) => {
+router.get('/teams-sync/mappings', requireAdminSection('teamsSync'), (req, res) => {
   const scope = req.adminRole === 'office' ? req.adminOffice : req.adminRole === 'restricted_admin' ? req.adminOffices : null;
   res.json({ mappings: teamsSync.listMappings(scope) });
 });
 
-router.post('/teams-sync/mappings', requireSection('teamsSync'), (req, res) => {
+router.post('/teams-sync/mappings', requireAdminSection('teamsSync'), (req, res) => {
   const { teamId, teamName, channelId, channelName, office } = req.body || {};
   if (!teamId || !channelId || !office) {
     return res.status(400).json({ error: 'teamId, channelId, and office are required.' });
@@ -2154,7 +2301,7 @@ router.post('/teams-sync/mappings', requireSection('teamsSync'), (req, res) => {
   res.json({ ok: true });
 });
 
-router.delete('/teams-sync/mappings/:channelId', requireSection('teamsSync'), (req, res) => {
+router.delete('/teams-sync/mappings/:channelId', requireAdminSection('teamsSync'), (req, res) => {
   const existing = teamsSync.listMappings(null).find((m) => m.channelId === req.params.channelId);
   if (!existing) return res.status(404).json({ error: 'Mapping not found.' });
   if (req.adminRole === 'office' && existing.office !== req.adminOffice) {
@@ -2170,7 +2317,7 @@ router.delete('/teams-sync/mappings/:channelId', requireSection('teamsSync'), (r
 // Manual "Sync Now" - always polls EVERY mapped channel across every office
 // (a single Azure AD app/token covers the whole tenant, there's no per-office
 // split to scope this to), same as clicking it is a company-wide action.
-router.post('/teams-sync/sync-now', requireSection('teamsSync'), async (req, res) => {
+router.post('/teams-sync/sync-now', requireAdminSection('teamsSync'), async (req, res) => {
   try {
     const result = await teamsSync.runSync();
     res.json({ ok: true, ...result });
@@ -2184,7 +2331,7 @@ router.post('/teams-sync/sync-now', requireSection('teamsSync'), async (req, res
 // - copy-paste the exact text of a department's Teams message here instead.
 // Goes through the exact same AI parse -> match -> apply/queue pipeline as a
 // real auto-synced message, so accuracy is identical either way.
-router.post('/teams-sync/parse-manual', requireSection('teamsSync'), async (req, res) => {
+router.post('/teams-sync/parse-manual', requireAdminSection('teamsSync'), async (req, res) => {
   const { office, text, messageDate } = req.body || {};
   if (!office) return res.status(400).json({ error: 'office is required.' });
   if (req.adminRole === 'office' && office !== req.adminOffice) {
@@ -2201,16 +2348,32 @@ router.post('/teams-sync/parse-manual', requireSection('teamsSync'), async (req,
   }
 });
 
-router.get('/teams-sync/sync-health', requireSection('teamsSync'), (req, res) => {
+router.get('/teams-sync/sync-health', requireAdminSection('teamsSync'), (req, res) => {
   res.json({ runs: teamsSync.getRecentSyncRuns() });
 });
 
-router.get('/teams-sync/reviews', requireSection('teamsSync'), (req, res) => {
+router.get('/teams-sync/reviews', requireAdminSection('teamsSync'), (req, res) => {
   const scope = req.adminRole === 'office' ? req.adminOffice : req.adminRole === 'restricted_admin' ? req.adminOffices : null;
   res.json({ reviews: teamsSync.listPendingReviews(scope) });
 });
 
-router.post('/teams-sync/reviews/:id/resolve', requireSection('teamsSync'), (req, res) => {
+// Resolve/dismiss act on one review's office - same per-office 403 as the
+// mapping routes above, checked against the review row itself.
+function assertReviewOfficeAllowed(req, res) {
+  const office = teamsSync.getReviewOffice(Number(req.params.id));
+  if (office === null) {
+    res.status(404).json({ error: 'Review item not found.' });
+    return false;
+  }
+  if (req.adminRole === 'restricted_admin' && !req.adminOffices.includes(office)) {
+    res.status(403).json({ error: 'You do not have access to this office.' });
+    return false;
+  }
+  return true;
+}
+
+router.post('/teams-sync/reviews/:id/resolve', requireAdminSection('teamsSync'), (req, res) => {
+  if (!assertReviewOfficeAllowed(req, res)) return;
   const { employeeId, employeeName, workDate, classification } = req.body || {};
   try {
     teamsSync.resolveReview(Number(req.params.id), { employeeId, employeeName, workDate, classification });
@@ -2220,7 +2383,8 @@ router.post('/teams-sync/reviews/:id/resolve', requireSection('teamsSync'), (req
   }
 });
 
-router.post('/teams-sync/reviews/:id/dismiss', requireSection('teamsSync'), (req, res) => {
+router.post('/teams-sync/reviews/:id/dismiss', requireAdminSection('teamsSync'), (req, res) => {
+  if (!assertReviewOfficeAllowed(req, res)) return;
   teamsSync.dismissReview(Number(req.params.id));
   res.json({ ok: true });
 });
