@@ -299,7 +299,7 @@ export default function CallManager({ session }) {
             left: 0,
             right: 0,
             zIndex: 1000,
-            background: 'var(--danger)',
+            background: 'var(--danger-solid)',
             color: '#fff',
             padding: '12px 20px',
             display: 'flex',
@@ -309,7 +309,7 @@ export default function CallManager({ session }) {
         >
           <span>📞 Incoming call — {incoming.contactId} ({incoming.office})</span>
           <div style={{ display: 'flex', gap: 8 }}>
-            <button onClick={acceptIncoming} style={{ background: 'var(--success)' }}>Accept</button>
+            <button onClick={acceptIncoming} style={{ background: 'var(--success-solid)' }}>Accept</button>
             <button onClick={rejectIncoming} style={{ background: '#fff', color: 'var(--danger)' }}>Reject</button>
           </div>
         </div>
@@ -323,7 +323,7 @@ export default function CallManager({ session }) {
             left: 0,
             right: 0,
             zIndex: 1000,
-            background: 'var(--success)',
+            background: 'var(--success-solid)',
             color: '#fff',
             padding: '10px 20px',
             display: 'flex',
@@ -338,7 +338,7 @@ export default function CallManager({ session }) {
             <button onClick={toggleMute} style={{ background: '#fff', color: 'var(--success)' }}>
               {muted ? 'Unmute' : 'Mute'}
             </button>
-            <button onClick={hangup} style={{ background: 'var(--danger)' }}>Hang Up</button>
+            <button onClick={hangup} style={{ background: 'var(--danger-solid)' }}>Hang Up</button>
           </div>
         </div>
       )}

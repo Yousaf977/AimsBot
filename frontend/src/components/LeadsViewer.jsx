@@ -276,7 +276,7 @@ export default function LeadsViewer({ session }) {
             }}
           >
             <table style={{ minWidth: '1400px', width: '100%', borderCollapse: 'collapse' }}>
-            <thead style={{ position: 'sticky', top: 0, zIndex: 10, background: 'white', boxShadow: '0 2px 4px rgba(0,0,0,0.1)' }}>
+            <thead style={{ position: 'sticky', top: 0, zIndex: 10, background: 'var(--card-bg)', boxShadow: '0 2px 4px rgba(0,0,0,0.1)' }}>
               <tr>
                 <th>Updated</th>
                 <th>Interview Date</th>
@@ -333,7 +333,7 @@ export default function LeadsViewer({ session }) {
                                 <span>{outcomeLabel}</span>
                                 <button
                                   onClick={() => setOutcome(lead, { remove: [outcomeVal] })}
-                                  style={{ background: 'none', border: 'none', cursor: 'pointer', color: '#888', padding: 0, fontSize: 10 }}
+                                  style={{ background: 'none', border: 'none', cursor: 'pointer', color: 'var(--text-muted)', padding: 0, fontSize: 10 }}
                                 >
                                   ✕
                                 </button>

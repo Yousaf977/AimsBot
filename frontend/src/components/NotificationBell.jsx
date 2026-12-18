@@ -52,16 +52,15 @@ export default function NotificationBell({ unreadCount, onSelectItem }) {
   return (
     <div ref={rootRef} style={{ position: 'relative' }}>
       <button
-        className="secondary"
+        className="secondary icon-button"
         onClick={toggleOpen}
-        style={{ position: 'relative', padding: '8px 10px' }}
+        aria-label={unreadCount > 0 ? `Notifications, ${unreadCount} unread` : 'Notifications'}
         title="Notifications"
       >
         <Icon name="bell" size={18} />
         {unreadCount > 0 && (
           <span
-            className="badge error"
-            style={{ position: 'absolute', top: -6, right: -6, fontSize: 10, padding: '1px 5px', borderRadius: 999 }}
+            style={{ position: 'absolute', top: -6, right: -6, fontSize: 11, lineHeight: '16px', minWidth: 18, padding: '1px 4px', borderRadius: 999, background: 'var(--danger-solid)', color: '#fff' }}
           >
             {unreadCount > 99 ? '99+' : unreadCount}
           </span>
@@ -74,13 +73,13 @@ export default function NotificationBell({ unreadCount, onSelectItem }) {
             position: 'absolute',
             right: 0,
             top: '110%',
-            width: 340,
+            width: 'min(340px, calc(100vw - 32px))',
             maxHeight: 420,
             overflowY: 'auto',
             background: 'var(--card-bg)',
             border: '1px solid var(--border)',
             borderRadius: 10,
-            boxShadow: '0 8px 24px rgba(0,0,0,0.18)',
+            boxShadow: 'var(--shadow-pop)',
             zIndex: 50,
           }}
         >

@@ -2,6 +2,7 @@ const express = require('express');
 const multer = require('multer');
 const { db, getConfig, setConfig } = require('../db');
 const whatsapp = require('../services/whatsapp');
+const whatsappConnect = require('../services/whatsappConnect');
 const metaMessaging = require('../services/metaMessaging');
 const googleSheets = require('../services/googleSheets');
 const googleDrive = require('../services/googleDrive');
@@ -1537,8 +1538,8 @@ router.put('/offices/:city', requireAdminSection('meta'), (req, res) => {
   if (!office) return res.status(404).json({ error: `Unknown office "${city}".` });
 
   whatsapp.upsertOfficeCredentials(city, {
-    phone_number_id: phoneNumberId ?? office.phone_number_id,
-    access_token: accessToken || office.access_token, // keep existing token if blank (masked) was submitted
+    phone_number_id: typeof phoneNumberId === 'string' ? phoneNumberId.trim() : office.phone_number_id,
+    access_token: (accessToken || '').trim() || office.access_token, // keep existing token if blank (masked) was submitted
   });
 
   if (typeof driveFolderId === 'string') {
@@ -1549,6 +1550,36 @@ router.put('/offices/:city', requireAdminSection('meta'), (req, res) => {
   }
 
   res.json({ ok: true });
+});
+
+// The real "connect a number" action: checks the details with Meta, registers
+// the number, subscribes the app, and only then saves (see
+// services/whatsappConnect.js). target 'secondary' = an extra number for the
+// office, root-admin-only like the other extra-number routes above.
+router.post('/offices/:city/connect-number', requireAdminSection('meta'), async (req, res, next) => {
+  if (!assertOfficeAllowed(req, res)) return;
+  const { city } = req.params;
+  if (!whatsapp.getOfficeByCity(city)) return res.status(404).json({ error: `Unknown office "${city}".` });
+  const { target, phoneNumberId, accessToken, wabaId, label, pin, siteUrl } = req.body || {};
+  if (target === 'secondary' && req.adminRole !== 'admin') {
+    return res.status(403).json({ error: 'Only the main admin can add extra numbers.' });
+  }
+  try {
+    res.json(
+      await whatsappConnect.connectNumber({
+        city,
+        target: target === 'secondary' ? 'secondary' : 'primary',
+        phoneNumberId,
+        accessToken,
+        wabaId,
+        label,
+        pin,
+        siteUrl,
+      })
+    );
+  } catch (err) {
+    next(err);
+  }
 });
 
 // Production setup step: subscribes this app to the office's WhatsApp
@@ -1575,9 +1606,9 @@ router.post('/offices/:city/subscribe-waba', requireAdminSection('meta'), async 
 router.post('/offices/:city/whatsapp-embedded-signup', requireAdminSection('meta'), async (req, res) => {
   if (!assertOfficeAllowed(req, res)) return;
   const { city } = req.params;
-  const { code, wabaId, phoneNumberId } = req.body || {};
-  if (!code || !wabaId || !phoneNumberId) {
-    return res.status(400).json({ error: 'code, wabaId, and phoneNumberId are all required.' });
+  const { code, wabaId, siteUrl } = req.body || {};
+  if (!code || !wabaId) {
+    return res.status(400).json({ error: 'code and wabaId are both required.' });
   }
   const office = whatsapp.getOfficeByCity(city);
   if (!office) return res.status(404).json({ error: `Unknown office "${city}".` });
@@ -1585,16 +1616,14 @@ router.post('/offices/:city/whatsapp-embedded-signup', requireAdminSection('meta
   const exchange = await whatsapp.exchangeEmbeddedSignupCode(code);
   if (!exchange.ok) return res.status(400).json({ step: 'exchange', error: exchange.error });
 
-  whatsapp.upsertOfficeCredentials(city, { phone_number_id: phoneNumberId, access_token: exchange.accessToken });
-  whatsapp.setOfficeWabaId(city, wabaId);
-
-  const subscribe = await whatsapp.subscribeAppToWaba(city);
-  res.json({
-    ok: true,
-    subscribed: subscribe.ok,
-    subscribeError: subscribe.ok ? null : subscribe.error,
-    expiresIn: exchange.expiresIn,
-  });
+  // Meta's popup leaves the phone number ID out for some sign-ups.
+  const phoneNumberId = req.body.phoneNumberId || (await whatsappConnect.findPhoneNumberId(wabaId, exchange.accessToken));
+  if (!phoneNumberId) {
+    return res.status(400).json({ step: 'phone', error: 'Meta connected the account but did not say which number. Copy its Phone Number ID from WhatsApp Manager and connect it from Admin Settings.' });
+  }
+  const result = await whatsappConnect.connectNumber({ city, phoneNumberId, accessToken: exchange.accessToken, wabaId, siteUrl });
+  if (!result.ok) return res.status(400).json({ step: 'connect', error: result.error, steps: result.steps });
+  res.json({ ok: true, subscribed: true, subscribeError: null, steps: result.steps, expiresIn: exchange.expiresIn });
 });
 
 router.get('/offices/:city/waba-subscriptions', requireAdminSection('meta'), async (req, res) => {

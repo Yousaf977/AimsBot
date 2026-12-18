@@ -42,4 +42,37 @@ function getKarachiNow() {
   return new Date(get('year'), get('month') - 1, get('day'), hour === 24 ? 0 : hour, get('minute'), get('second'));
 }
 
-export { formatDateTime, formatShortDateTime, getKarachiNow };
+// --- Chat screen: short, relative forms -------------------------------------
+const inKarachi = (ts, opts) => new Date(ts).toLocaleString('en-US', { timeZone: TIMEZONE, ...opts });
+
+// "2026-12-18" in Pakistan - equal for two moments on the same calendar day.
+function dayKey(ts) {
+  return new Date(ts).toLocaleDateString('en-CA', { timeZone: TIMEZONE });
+}
+
+function formatClock(ts) {
+  return ts ? inKarachi(ts, { hour: 'numeric', minute: '2-digit' }) : '';
+}
+
+// "Today", "Yesterday", "Tomorrow", else "Sat, Dec 12" (with the year if it isn't this one).
+function formatDayLabel(ts) {
+  if (!ts) return '';
+  const day = 86400000;
+  const key = dayKey(ts);
+  const now = Date.now();
+  if (key === dayKey(now)) return 'Today';
+  if (key === dayKey(now - day)) return 'Yesterday';
+  if (key === dayKey(now + day)) return 'Tomorrow';
+  const sameYear = key.slice(0, 4) === dayKey(now).slice(0, 4);
+  return inKarachi(ts, { weekday: 'short', month: 'short', day: 'numeric', ...(sameYear ? {} : { year: 'numeric' }) });
+}
+
+// Chat list: the time today, otherwise the day.
+function formatListTime(ts) {
+  if (!ts) return '';
+  if (dayKey(ts) === dayKey(Date.now())) return formatClock(ts);
+  if (dayKey(ts) === dayKey(Date.now() - 86400000)) return 'Yesterday';
+  return inKarachi(ts, { month: 'short', day: 'numeric' });
+}
+
+export { formatDateTime, formatShortDateTime, getKarachiNow, dayKey, formatClock, formatDayLabel, formatListTime };

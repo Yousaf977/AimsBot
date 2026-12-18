@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { apiFetch } from '../api.js';
+import { ConnectSteps, PinField, useConnectNumber } from './ConnectSteps.jsx';
 
 // One connected secondary WhatsApp number inside an OfficeCard - mirrors the
 // office's own Phone Number ID/Access Token/WABA ID/Test/Subscribe fields,
@@ -10,7 +11,8 @@ export default function SecondaryNumberRow({ city, number, onChanged, canManage 
   const [accessToken, setAccessToken] = useState('');
   const [label, setLabel] = useState(number.label || '');
   const [wabaId, setWabaId] = useState(number.wabaId || '');
-  const [saving, setSaving] = useState(false);
+  const [pin, setPin] = useState('');
+  const { connecting, result, connect } = useConnectNumber(city);
   const [testing, setTesting] = useState(false);
   const [subscribing, setSubscribing] = useState(false);
   const [checking, setChecking] = useState(false);
@@ -19,25 +21,12 @@ export default function SecondaryNumberRow({ city, number, onChanged, canManage 
   const [wabaStatusMsg, setWabaStatusMsg] = useState(null);
 
   async function handleSave() {
-    setSaving(true);
     setStatusMsg(null);
-    try {
-      await apiFetch(`/admin/offices/${city}/secondary-numbers`, {
-        method: 'POST',
-        body: JSON.stringify({
-          phoneNumberId: number.phoneNumberId,
-          accessToken: accessToken || undefined,
-          label,
-          wabaId,
-        }),
-      });
+    const res = await connect({ target: 'secondary', phoneNumberId: number.phoneNumberId, accessToken, label, wabaId, pin });
+    if (res.ok) {
       setAccessToken('');
-      setStatusMsg({ ok: true, text: 'Saved.' });
+      setPin('');
       onChanged();
-    } catch (err) {
-      setStatusMsg({ ok: false, text: err.message });
-    } finally {
-      setSaving(false);
     }
   }
 
@@ -125,17 +114,22 @@ export default function SecondaryNumberRow({ city, number, onChanged, canManage 
 
           <label style={{ marginTop: 8 }}>WhatsApp Business Account ID</label>
           <input type="text" value={wabaId} onChange={(e) => setWabaId(e.target.value)} placeholder="e.g. 1546713093368482" />
+
+          <PinField value={pin} onChange={setPin} />
         </>
       )}
       {!canManage && wabaId && <p className="muted" style={{ margin: '6px 0 0' }}>WABA: {wabaId}</p>}
 
       <div className="button-row">
-        {canManage && <button onClick={handleSave} disabled={saving}>{saving ? 'Saving…' : 'Save'}</button>}
+        {canManage && (
+          <button onClick={handleSave} disabled={connecting || !wabaId}>{connecting ? 'Connecting with Meta…' : 'Save and connect'}</button>
+        )}
         <button className="secondary" onClick={handleTest} disabled={testing}>
           {testing ? 'Testing…' : 'Test Connection'}
         </button>
       </div>
       {statusMsg && <p className={`status-line ${statusMsg.ok ? 'success' : 'error'}`}>{statusMsg.text}</p>}
+      <ConnectSteps result={result} />
 
       <div className="button-row">
         <button className="secondary" onClick={handleSubscribe} disabled={subscribing || !wabaId}>

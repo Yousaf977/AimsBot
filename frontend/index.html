@@ -4,6 +4,10 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <link rel="icon" type="image/png" href="/aims_favicon.png" />
+    <script>
+      // Before first paint, so a dark-theme user never sees a white flash.
+      try { document.documentElement.dataset.theme = localStorage.getItem('aimsbot_theme') || 'light'; } catch (e) {}
+    </script>
     <title>Aims Technologies — Recruitment Bot Admin</title>
   </head>
   <body>

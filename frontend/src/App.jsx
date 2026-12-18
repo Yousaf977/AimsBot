@@ -159,7 +159,7 @@ function applyStoredOrder(items, storedKeys) {
 // which moving the pointer up/down live-reorders the list, matching the
 // familiar mobile-homescreen-icon interaction. The chosen order is saved to
 // localStorage (per role, via `storageKey`) so it persists across reloads.
-function DraggableNav({ items, activeTab, onSelect, storageKey, unreadCounts }) {
+function DraggableNav({ items, activeTab, onSelect, storageKey, unreadCounts, collapsed, onExpand }) {
   // Manual open/closed override for the "Admin Settings" group, keyed by
   // group key - undefined means "no manual choice yet", in which case the
   // group defaults to open exactly when the current page lives inside it
@@ -192,6 +192,12 @@ function DraggableNav({ items, activeTab, onSelect, storageKey, unreadCounts }) 
     setLiveItems(applyStoredOrder(items, order));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [items, storageKey]);
+
+  // Keep the current page's entry in view when the list is long enough to scroll.
+  const navRef = useRef(null);
+  useEffect(() => {
+    navRef.current?.querySelector('.nav-item.active:not(.nav-group-toggle)')?.scrollIntoView({ block: 'nearest' });
+  }, [activeTab, collapsed]);
 
   const pressTimerRef = useRef(null);
   const armedRef = useRef(false);
@@ -285,7 +291,11 @@ function DraggableNav({ items, activeTab, onSelect, storageKey, unreadCounts }) 
       suppressClickRef.current = false;
       return;
     }
-    if (item.group) {
+    if (item.group && collapsed) {
+      // The icon rail has no room for sub-items - open the full sidebar.
+      onExpand();
+      setExpandedGroups((prev) => ({ ...prev, [item.key]: true }));
+    } else if (item.group) {
       setExpandedGroups((prev) => ({ ...prev, [item.key]: !isGroupOpen(item) }));
     } else {
       onSelect(item.key);
@@ -293,10 +303,10 @@ function DraggableNav({ items, activeTab, onSelect, storageKey, unreadCounts }) 
   }
 
   return (
-    <nav className="sidebar-nav" onPointerMove={handlePointerMove} onPointerUp={finishPress} onPointerLeave={finishPress} onPointerCancel={finishPress}>
+    <nav ref={navRef} className="sidebar-nav" onPointerMove={handlePointerMove} onPointerUp={finishPress} onPointerLeave={finishPress} onPointerCancel={finishPress}>
       {liveItems.map((item) => {
         if (item.group) {
-          const open = isGroupOpen(item);
+          const open = !collapsed && isGroupOpen(item);
           const containsActive = item.children.some((c) => c.key === activeTab);
           return (
             <div key={item.key} className="nav-group">
@@ -306,9 +316,11 @@ function DraggableNav({ items, activeTab, onSelect, storageKey, unreadCounts }) 
                 style={{ touchAction: 'none' }}
                 onPointerDown={(e) => handlePointerDown(e, item.key)}
                 onClick={() => handleClick(item)}
+                aria-expanded={open}
+                title={collapsed ? item.label : undefined}
               >
                 <span className="icon-wrap"><Icon name={item.icon} size={17} /></span>
-                {item.label}
+                <span className="nav-label">{item.label}</span>
                 <span className="nav-group-chevron"><Icon name="chevronDown" size={14} /></span>
               </button>
               {open && (
@@ -320,7 +332,7 @@ function DraggableNav({ items, activeTab, onSelect, storageKey, unreadCounts }) 
                       onClick={() => onSelect(child.key)}
                     >
                       <span className="icon-wrap"><Icon name={child.icon} size={15} /></span>
-                      {child.label}
+                      <span className="nav-label">{child.label}</span>
                     </button>
                   ))}
                 </div>
@@ -338,9 +350,11 @@ function DraggableNav({ items, activeTab, onSelect, storageKey, unreadCounts }) 
             style={{ touchAction: 'none' }}
             onPointerDown={(e) => handlePointerDown(e, item.key)}
             onClick={() => handleClick(item)}
+            aria-current={activeTab === item.key ? 'page' : undefined}
+            title={collapsed ? item.label : undefined}
           >
             <span className="icon-wrap"><Icon name={item.icon} size={17} /></span>
-            {item.label}
+            <span className="nav-label">{item.label}</span>
             {unread > 0 && <span className="nav-badge unread-badge">{unread > 99 ? '99+' : unread}</span>}
           </button>
         );
@@ -349,29 +363,46 @@ function DraggableNav({ items, activeTab, onSelect, storageKey, unreadCounts }) 
   );
 }
 
-function BackendStatusBanner() {
-  const [status, setStatus] = useState('checking');
-
+// Re-checked every 30s so the sidebar's "Online" is always a real answer, not
+// just what was true when the page first loaded.
+function useServerOnline() {
+  const [online, setOnline] = useState(true);
   useEffect(() => {
     let cancelled = false;
-    fetch('/api/health')
-      .then((res) => (res.ok ? setStatus('online') : setStatus('offline')))
-      .catch(() => !cancelled && setStatus('offline'));
-    return () => { cancelled = true; };
+    function check() {
+      fetch('/api/health', { cache: 'no-store' })
+        .then((res) => !cancelled && setOnline(res.ok))
+        .catch(() => !cancelled && setOnline(false));
+    }
+    check();
+    const id = setInterval(check, 30000);
+    return () => {
+      cancelled = true;
+      clearInterval(id);
+    };
   }, []);
+  return online;
+}
 
-  if (status === 'checking') return null;
-
-  return (
-    <div className={`top-banner ${status === 'offline' ? 'offline' : ''}`}>
-      <span>
-        {status === 'online'
-          ? '● BACKEND CONNECTED — conversation state, Sheets, and Drive writes are live.'
-          : '● BACKEND UNREACHABLE — start the backend (npm run dev in backend/) and refresh.'}
-      </span>
-      <span className="top-banner-pill">{status === 'online' ? 'LIVE' : 'OFFLINE'}</span>
-    </div>
-  );
+// Small per-browser display preferences. Falls back to in-memory only when
+// localStorage is unavailable (private browsing etc.).
+function usePreference(key, initial) {
+  const [value, setValue] = useState(() => {
+    try {
+      return localStorage.getItem(key) || initial;
+    } catch {
+      return initial;
+    }
+  });
+  function update(next) {
+    setValue(next);
+    try {
+      localStorage.setItem(key, next);
+    } catch {
+      /* still applies for this visit */
+    }
+  }
+  return [value, update];
 }
 
 export default function App() {
@@ -380,6 +411,12 @@ export default function App() {
   const [metaSubTab, setMetaSubTab] = useState('offices');
   const [offices, setOffices] = useState([]);
   const [unreadCounts, setUnreadCounts] = useState({ conversations: 0, socialChats: 0 });
+  const online = useServerOnline();
+  // index.html applies the saved theme before first paint; this keeps it in sync.
+  const [theme, setTheme] = usePreference('aimsbot_theme', 'light');
+  const [sidebarMode, setSidebarMode] = usePreference('aimsbot_sidebar', 'full');
+  const [drawerOpen, setDrawerOpen] = useState(false); // small screens only
+  const collapsed = sidebarMode === 'rail' && !drawerOpen;
   const [notifPermission, setNotifPermission] = useState(() => notificationSupportStatus());
   // Set when a notification bell item is clicked - tells ConversationsInbox/
   // SocialMediaChats which exact contact to jump straight into (see their
@@ -394,6 +431,17 @@ export default function App() {
     window.addEventListener(UNAUTHORIZED_EVENT, onUnauthorized);
     return () => window.removeEventListener(UNAUTHORIZED_EVENT, onUnauthorized);
   }, []);
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+  }, [theme]);
+
+  useEffect(() => {
+    if (!drawerOpen) return undefined;
+    const onKey = (e) => e.key === 'Escape' && setDrawerOpen(false);
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [drawerOpen]);
 
   function handleNotificationSelect(item) {
     setTab(item.kind === 'social' ? 'socialchats' : 'conversations');
@@ -527,30 +575,45 @@ export default function App() {
   return (
     <div className="app-layout">
       <CallManager session={session} />
-      <aside className="sidebar">
+      {drawerOpen && <button className="sidebar-scrim" aria-label="Close menu" onClick={() => setDrawerOpen(false)} />}
+      <aside className={`sidebar ${collapsed ? 'collapsed' : ''} ${drawerOpen ? 'drawer-open' : ''}`}>
         <div className="sidebar-logo">
-          <img src="/aims_logo.png" alt="Aims Technologies" className="sidebar-logo-mark" />
+          <img src="/aims_favicon.png" alt="" className="sidebar-logo-mark" />
           <div className="sidebar-logo-text">
-            <div className="brand">AIMS <span>Technologies</span></div>
+            <div className="brand">AIMS Technologies</div>
             <div className="tagline">
-              {isAdmin ? 'Recruitment Bot Admin' : isRestrictedAdmin ? `${session.username} (Restricted Admin)` : `${session.office} HR`}
+              {isAdmin ? 'Recruitment admin' : isRestrictedAdmin ? `${session.username} (Restricted Admin)` : `${session.office} HR`}
             </div>
           </div>
+          <button
+            className="icon-button collapse-button"
+            aria-label={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+            title={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+            onClick={() => setSidebarMode(collapsed ? 'full' : 'rail')}
+          >
+            <span className="collapse-icon"><Icon name="sidebar" size={17} /></span>
+          </button>
         </div>
 
         <DraggableNav
           items={sidebarItems}
           activeTab={activeTab}
-          onSelect={setTab}
+          onSelect={(key) => {
+            setTab(key);
+            setDrawerOpen(false);
+          }}
           storageKey={`aimsbot_nav_order_${session.role}`}
           unreadCounts={unreadCounts}
+          collapsed={collapsed}
+          onExpand={() => setSidebarMode('full')}
         />
 
         <div className="sidebar-footer">
-          <div className="sidebar-status">
-            <span className="status-dot" />
-            System Online
+          <div className="sidebar-status" title={online ? 'Server online' : 'Server offline'}>
+            <span className={`status-dot ${online ? '' : 'offline'}`} />
+            <span className="sidebar-footer-detail">{online ? 'Server online' : 'Server offline'}</span>
           </div>
+          <div className="sidebar-footer-detail">
           <div className="muted-line">
             {isAdmin
               ? `Serving ${offices.filter((o) => o.verified).length} of 3 offices`
@@ -558,37 +621,50 @@ export default function App() {
               ? (session.offices || []).join(', ') || 'No offices assigned'
               : session.office}
           </div>
-          <p className="muted" style={{ fontSize: 10, marginTop: 8, marginBottom: 0 }}>
-            Notifications: {notifPermission}
-          </p>
+          {notifPermission === 'unsupported' && (
+            <p className="muted" style={{ marginTop: 8, marginBottom: 0 }}>This browser can't show desktop notifications.</p>
+          )}
           {notifPermission === 'default' && (
             <button
               className="secondary"
-              style={{ width: '100%', marginTop: 8 }}
               onClick={() => requestNotificationPermissionNow().then(setNotifPermission)}
             >
-              🔔 Enable Desktop Notifications
+              Turn on notifications
             </button>
           )}
           {notifPermission === 'denied' && (
-            <p className="muted" style={{ fontSize: 11, marginTop: 8, marginBottom: 0 }}>
-              🔕 Notifications blocked - click the 🔒/ⓘ icon next to the address bar and allow Notifications for this
+            <p className="muted" style={{ marginTop: 8, marginBottom: 0 }}>
+              Notifications blocked - click the 🔒/ⓘ icon next to the address bar and allow Notifications for this
               site to get call/message popups on this PC.
             </p>
           )}
+          </div>
         </div>
-        <button className="sidebar-signout" onClick={() => { clearCredentials(); setSession(null); }}>
-          <Icon name="signOut" size={15} /> Sign Out
+        <button className="sidebar-signout" title="Sign out" onClick={() => { clearCredentials(); setSession(null); }}>
+          <Icon name="signOut" size={17} /> <span className="nav-label">Sign out</span>
         </button>
       </aside>
 
       <div className="main-column">
-        {isAdmin && <BackendStatusBanner />}
-        <div className={`content ${activeTab === 'conversations' || activeTab === 'socialchats' || activeTab === 'cvdatabase' || activeTab === 'leads' || activeTab === 'outcomeTracker' || activeTab === 'evaluation' || activeTab === 'calllogs' || activeTab === 'google' || activeTab === 'learning' || activeTab === 'hr' || activeTab === 'tardy' || activeTab === 'referrals' ? 'content-wide' : ''}`}>
+        {!online && (
+          <div className="top-banner" role="alert">
+            Can't reach the server. New messages and changes won't load until it's back.
+          </div>
+        )}
+        <div className={`content ${activeTab === 'conversations' || activeTab === 'socialchats' ? 'content-chat' : ''} ${activeTab === 'conversations' || activeTab === 'socialchats' || activeTab === 'cvdatabase' || activeTab === 'leads' || activeTab === 'outcomeTracker' || activeTab === 'evaluation' || activeTab === 'calllogs' || activeTab === 'google' || activeTab === 'learning' || activeTab === 'hr' || activeTab === 'tardy' || activeTab === 'referrals' ? 'content-wide' : ''}`}>
           <div className="content-header">
-            <div>
-              <h1>{meta.title}</h1>
-            </div>
+            <button className="secondary icon-button menu-button" aria-label="Open menu" onClick={() => setDrawerOpen(true)}>
+              <Icon name="menu" size={18} />
+            </button>
+            <h1 style={{ flex: 1, minWidth: 0 }}>{meta.title}</h1>
+            <button
+              className="secondary icon-button"
+              aria-label={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
+              title={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
+              onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}
+            >
+              <Icon name={theme === 'dark' ? 'sun' : 'moon'} size={18} />
+            </button>
             <NotificationBell
               unreadCount={(unreadCounts.conversations || 0) + (unreadCounts.socialChats || 0)}
               onSelectItem={handleNotificationSelect}

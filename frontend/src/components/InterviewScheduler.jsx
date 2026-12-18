@@ -69,7 +69,7 @@ function LeadDetailPanel({ lead, onClose, onSetOutcome }) {
                 <span>{OUTCOME_OPTIONS.find((o) => o.value === outcomeVal)?.label || outcomeVal}</span>
                 <button
                   onClick={() => onSetOutcome(lead, { remove: [outcomeVal] })}
-                  style={{ background: 'none', border: 'none', cursor: 'pointer', color: '#888', padding: 0 }}
+                  style={{ background: 'none', border: 'none', cursor: 'pointer', color: 'var(--text-muted)', padding: 0 }}
                 >
                   ✕
                 </button>
@@ -298,11 +298,11 @@ export default function InterviewScheduler({ session }) {
                       {outcomes.map((outcomeVal) => {
                         const outcomeLabel = OUTCOME_OPTIONS.find((o) => o.value === outcomeVal)?.label || outcomeVal;
                         return (
-                          <div key={outcomeVal} style={{ display: 'flex', alignItems: 'center', gap: 3, background: 'white', padding: '3px 6px', borderRadius: 2, fontSize: 12 }}>
+                          <div key={outcomeVal} style={{ display: 'flex', alignItems: 'center', gap: 3, background: 'var(--card-bg)', padding: '3px 6px', borderRadius: 2, fontSize: 12 }}>
                             <span>{outcomeLabel}</span>
                             <button
                               onClick={() => setOutcome(lead, { remove: [outcomeVal] })}
-                              style={{ background: 'none', border: 'none', cursor: 'pointer', color: '#888', padding: 0 }}
+                              style={{ background: 'none', border: 'none', cursor: 'pointer', color: 'var(--text-muted)', padding: 0 }}
                             >
                               ✕
                             </button>

@@ -219,7 +219,7 @@ export default function OutcomeTracker({ session }) {
                             <span>{outcomeLabel}</span>
                             <button
                               onClick={() => setOutcome(lead, { remove: [outcomeVal] })}
-                              style={{ background: 'none', border: 'none', cursor: 'pointer', color: '#888', padding: 0, fontSize: 10 }}
+                              style={{ background: 'none', border: 'none', cursor: 'pointer', color: 'var(--text-muted)', padding: 0, fontSize: 10 }}
                             >
                               ✕
                             </button>
@@ -265,7 +265,7 @@ export default function OutcomeTracker({ session }) {
                             <span>{lead.hr_remark}</span>
                             <button
                               onClick={() => saveRemark(lead.id, null)}
-                              style={{ background: 'none', border: 'none', cursor: 'pointer', color: '#888', padding: 0, fontSize: 10 }}
+                              style={{ background: 'none', border: 'none', cursor: 'pointer', color: 'var(--text-muted)', padding: 0, fontSize: 10 }}
                               title="Clear this remark"
                             >
                               ✕

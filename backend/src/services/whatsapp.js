@@ -63,9 +63,11 @@ function getSecondaryNumber(phoneNumberId) {
 }
 
 function upsertOfficeCredentials(city, { phone_number_id, access_token }) {
+  // "Verified" only resets when the credentials really changed.
   db.prepare(
-    `UPDATE offices SET phone_number_id = ?, access_token = ?, verified = 0 WHERE city = ?`
-  ).run(phone_number_id, access_token, city);
+    `UPDATE offices SET verified = CASE WHEN phone_number_id IS ? AND access_token IS ? THEN verified ELSE 0 END,
+       phone_number_id = ?, access_token = ? WHERE city = ?`
+  ).run(phone_number_id, access_token, phone_number_id, access_token, city);
 }
 
 // CVs are filed under whichever office matches the candidate's SELECTED
@@ -174,7 +176,14 @@ async function getWabaSubscribedApps(city, override) {
   }
 }
 
-// GET /v18.0/{phone-number-id} - confirms the phone_number_id + access_token
+// Meta answers 200 for ANY valid ID, e.g. the WABA ID pasted in the wrong box
+// - which used to show a green "Verified". Only a real phone number has a
+// display_phone_number.
+const PHONE_FIELDS = 'display_phone_number,verified_name';
+const NOT_A_PHONE_ID =
+  'This is not a Phone Number ID (it may be the WhatsApp Business Account ID). Copy the one labelled "Phone number ID" in Meta.';
+
+// GET /{phone-number-id} - confirms the phone_number_id + access_token
 // pair is valid and returns the verified_name, used for the Admin Panel's
 // green "Verified" badge and Test Connection button.
 async function verifyOfficeConnection(city) {
@@ -184,7 +193,7 @@ async function verifyOfficeConnection(city) {
   }
 
   try {
-    const res = await fetch(`${GRAPH_BASE}/${office.phone_number_id}`, {
+    const res = await fetch(`${GRAPH_BASE}/${office.phone_number_id}?fields=${PHONE_FIELDS}`, {
       headers: { Authorization: `Bearer ${office.access_token}` },
     });
     const json = await res.json();
@@ -193,7 +202,9 @@ async function verifyOfficeConnection(city) {
       return { ok: false, error: json?.error?.message || `Graph API error (HTTP ${res.status})` };
     }
 
-    const displayName = json.verified_name || json.display_phone_number || office.city;
+    if (!json.display_phone_number) return { ok: false, error: NOT_A_PHONE_ID };
+
+    const displayName = json.verified_name || json.display_phone_number;
     db.prepare(
       `UPDATE offices SET display_name = ?, verified = 1, last_verified_at = ? WHERE city = ?`
     ).run(displayName, Date.now(), city);
@@ -213,14 +224,15 @@ async function verifySecondaryNumberConnection(phoneNumberId, accessToken) {
     return { ok: false, error: 'Missing phoneNumberId or accessToken.' };
   }
   try {
-    const res = await fetch(`${GRAPH_BASE}/${phoneNumberId}`, {
+    const res = await fetch(`${GRAPH_BASE}/${phoneNumberId}?fields=${PHONE_FIELDS}`, {
       headers: { Authorization: `Bearer ${accessToken}` },
     });
     const json = await res.json();
     if (!res.ok) {
       return { ok: false, error: json?.error?.message || `Graph API error (HTTP ${res.status})` };
     }
-    return { ok: true, displayName: json.verified_name || json.display_phone_number || phoneNumberId, raw: json };
+    if (!json.display_phone_number) return { ok: false, error: NOT_A_PHONE_ID };
+    return { ok: true, displayName: json.verified_name || json.display_phone_number, raw: json };
   } catch (err) {
     return { ok: false, error: err.message };
   }

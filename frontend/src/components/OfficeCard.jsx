@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { apiFetch } from '../api.js';
 import SecondaryNumberRow from './SecondaryNumberRow.jsx';
+import { ConnectSteps, PinField, useConnectNumber } from './ConnectSteps.jsx';
 
 // canManageNumbers: adding/editing/removing secondary numbers is root-admin
 // only server-side (requireAdmin), so restricted admins don't see those controls.
@@ -8,7 +9,8 @@ export default function OfficeCard({ office, onChanged, canManageNumbers = false
   const [phoneNumberId, setPhoneNumberId] = useState(office.phoneNumberId || '');
   const [accessToken, setAccessToken] = useState('');
   const [wabaId, setWabaId] = useState(office.wabaId || '');
-  const [saving, setSaving] = useState(false);
+  const [pin, setPin] = useState('');
+  const main = useConnectNumber(office.city);
   const [testing, setTesting] = useState(false);
   const [subscribing, setSubscribing] = useState(false);
   const [checking, setChecking] = useState(false);
@@ -22,24 +24,16 @@ export default function OfficeCard({ office, onChanged, canManageNumbers = false
   const [newAccessToken, setNewAccessToken] = useState('');
   const [newLabel, setNewLabel] = useState('');
   const [newWabaId, setNewWabaId] = useState('');
-  const [addingSecondary, setAddingSecondary] = useState(false);
-  const [addSecondaryMsg, setAddSecondaryMsg] = useState(null);
+  const [newPin, setNewPin] = useState('');
+  const extra = useConnectNumber(office.city);
 
   async function handleSave() {
-    setSaving(true);
     setStatusMsg(null);
-    try {
-      await apiFetch(`/admin/offices/${office.city}`, {
-        method: 'PUT',
-        body: JSON.stringify({ phoneNumberId, accessToken: accessToken || undefined, wabaId }),
-      });
+    const result = await main.connect({ target: 'primary', phoneNumberId, accessToken, wabaId, pin });
+    if (result.ok) {
       setAccessToken('');
-      setStatusMsg({ ok: true, text: 'Saved.' });
+      setPin('');
       onChanged();
-    } catch (err) {
-      setStatusMsg({ ok: false, text: err.message });
-    } finally {
-      setSaving(false);
     }
   }
 
@@ -140,28 +134,21 @@ export default function OfficeCard({ office, onChanged, canManageNumbers = false
   }
 
   async function handleAddSecondary() {
-    setAddingSecondary(true);
-    setAddSecondaryMsg(null);
-    try {
-      await apiFetch(`/admin/offices/${office.city}/secondary-numbers`, {
-        method: 'POST',
-        body: JSON.stringify({
-          phoneNumberId: newPhoneNumberId,
-          accessToken: newAccessToken,
-          label: newLabel,
-          wabaId: newWabaId,
-        }),
-      });
+    const result = await extra.connect({
+      target: 'secondary',
+      phoneNumberId: newPhoneNumberId,
+      accessToken: newAccessToken,
+      label: newLabel,
+      wabaId: newWabaId,
+      pin: newPin,
+    });
+    if (result.ok) {
       setNewPhoneNumberId('');
       setNewAccessToken('');
       setNewLabel('');
       setNewWabaId('');
-      setAddSecondaryMsg({ ok: true, text: `Connected - this number now also routes to ${office.city}.` });
+      setNewPin('');
       onChanged();
-    } catch (err) {
-      setAddSecondaryMsg({ ok: false, text: err.message });
-    } finally {
-      setAddingSecondary(false);
     }
   }
 
@@ -202,8 +189,20 @@ export default function OfficeCard({ office, onChanged, canManageNumbers = false
         placeholder={office.hasAccessToken ? 'Leave blank to keep existing token' : 'Paste access token'}
       />
 
+      <label>WhatsApp Business Account ID</label>
+      <input
+        type="text"
+        value={wabaId}
+        onChange={(e) => setWabaId(e.target.value)}
+        placeholder="e.g. 1546713093368482"
+      />
+
+      <PinField value={pin} onChange={setPin} />
+
       <div className="button-row">
-        <button onClick={handleSave} disabled={saving}>{saving ? 'Saving…' : 'Save'}</button>
+        <button onClick={handleSave} disabled={main.connecting || !phoneNumberId || !wabaId}>
+          {main.connecting ? 'Connecting with Meta…' : 'Save and connect'}
+        </button>
         <button className="secondary" onClick={handleTest} disabled={testing}>
           {testing ? 'Testing…' : 'Test Connection'}
         </button>
@@ -212,13 +211,7 @@ export default function OfficeCard({ office, onChanged, canManageNumbers = false
         <p className={`status-line ${statusMsg.ok ? 'success' : 'error'}`}>{statusMsg.text}</p>
       )}
 
-      <label style={{ marginTop: 16 }}>WhatsApp Business Account ID</label>
-      <input
-        type="text"
-        value={wabaId}
-        onChange={(e) => setWabaId(e.target.value)}
-        placeholder="e.g. 1546713093368482"
-      />
+      <ConnectSteps result={main.result} />
 
       <div className="button-row">
         <button className="secondary" onClick={handleSubscribe} disabled={subscribing || !wabaId}>
@@ -272,17 +265,17 @@ export default function OfficeCard({ office, onChanged, canManageNumbers = false
         <label>Label (optional)</label>
         <input type="text" value={newLabel} onChange={(e) => setNewLabel(e.target.value)} placeholder="e.g. business name shown in WhatsApp Manager" />
 
-        <label>WhatsApp Business Account ID (optional)</label>
-        <input type="text" value={newWabaId} onChange={(e) => setNewWabaId(e.target.value)} placeholder="Needed to Subscribe App to WABA below" />
+        <label>WhatsApp Business Account ID</label>
+        <input type="text" value={newWabaId} onChange={(e) => setNewWabaId(e.target.value)} placeholder="e.g. 1546713093368482" />
+
+        <PinField value={newPin} onChange={setNewPin} />
 
         <div className="button-row">
-          <button onClick={handleAddSecondary} disabled={addingSecondary || !newPhoneNumberId || !newAccessToken}>
-            {addingSecondary ? 'Connecting…' : 'Connect Number'}
+          <button onClick={handleAddSecondary} disabled={extra.connecting || !newPhoneNumberId || !newAccessToken || !newWabaId}>
+            {extra.connecting ? 'Connecting with Meta…' : 'Connect Number'}
           </button>
         </div>
-        {addSecondaryMsg && (
-          <p className={`status-line ${addSecondaryMsg.ok ? 'success' : 'error'}`}>{addSecondaryMsg.text}</p>
-        )}
+        <ConnectSteps result={extra.result} />
       </div>
       )}
     </div>

@@ -60,7 +60,7 @@ Business app"</b>, and scan the QR code with WhatsApp Business on your phone.</p
 
   // Receives WABA ID + Phone Number ID from the popup
   window.addEventListener('message', (event) => {
-    if (!event.origin.endsWith('facebook.com')) return;
+    if (!/^https:\/\/([\w-]+\.)*facebook\.com$/.test(event.origin)) return;
     try {
       const data = JSON.parse(event.data);
       if (data.type === 'WA_EMBEDDED_SIGNUP') {
@@ -84,8 +84,8 @@ Business app"</b>, and scan the QR code with WhatsApp Business on your phone.</p
       log('ERROR', 'Enter your Admin Panel username and password above first.', 'err');
       return;
     }
-    if (!wabaId || !phoneNumberId) {
-      log('ERROR', 'Did not receive a WABA ID / Phone Number ID from the popup yet - try again.', 'err');
+    if (!wabaId) { // the phone number ID is optional - the server can look it up
+      log('ERROR', 'Did not receive a WABA ID from the popup yet - try again.', 'err');
       return;
     }
     log('STATUS', 'Exchanging code and saving to ' + city + ' ...');
@@ -96,16 +96,17 @@ Business app"</b>, and scan the QR code with WhatsApp Business on your phone.</p
           'Content-Type': 'application/json',
           Authorization: 'Basic ' + btoa(user + ':' + pass),
         },
-        body: JSON.stringify({ code, wabaId, phoneNumberId }),
+        body: JSON.stringify({ code, wabaId, phoneNumberId, siteUrl: window.location.origin }),
       });
       const body = await res.json();
+      (body.steps || []).forEach((s) => log(s.label, s.detail, s.status === 'ok' ? 'ok' : 'err'));
       if (!res.ok) {
         log('FAILED', (body.step ? '[' + body.step + '] ' : '') + (body.error || ('HTTP ' + res.status)), 'err');
         return;
       }
       log('SAVED', city + ' now has this phone number\'s access token + WABA ID.', 'ok');
       log('APP SUBSCRIBED TO WABA', body.subscribed ? 'yes' : ('no - ' + body.subscribeError), body.subscribed ? 'ok' : 'err');
-      log('DONE', 'Go check Admin Settings -> WhatsApp Numbers -> ' + city + ' to confirm, then set up the webhook (see the instructions you were given).', 'ok');
+      log('DONE', 'Go check Admin Settings -> WhatsApp Numbers -> ' + city + ' to confirm.', 'ok');
     } catch (err) {
       log('FAILED', err.message, 'err');
     }

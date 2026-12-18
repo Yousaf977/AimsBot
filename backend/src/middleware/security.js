@@ -32,6 +32,10 @@ const helmetMiddleware = helmet({
       frameSrc: ["'self'", 'https://www.facebook.com', 'https://staticxx.facebook.com'],
     },
   },
+  // Helmet's default ('same-origin') cuts our page off from popups it opens,
+  // so the Facebook popup on whatsapp-connect.html could never hand its result
+  // back and the QR sign-up always ended in "Cancelled or failed".
+  crossOriginOpenerPolicy: { policy: 'same-origin-allow-popups' },
   frameguard: { action: 'deny' },
   noSniff: true,
   xssFilter: true,

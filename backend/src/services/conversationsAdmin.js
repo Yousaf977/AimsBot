@@ -61,8 +61,9 @@ async function sendMediaViaMeta(channel, contactId, { logText, displayType }) {
 function rowToConversation(r) {
   let name = null;
   let username = null;
+  let data = {};
   try {
-    const data = JSON.parse(r.data || '{}');
+    data = JSON.parse(r.data || '{}') || {};
     name = data.name || null;
     // Instagram/Messenger's own profile name/handle (see conversation/
     // flowEngine.js) - shown as a fallback when the candidate hasn't given
@@ -91,6 +92,14 @@ function rowToConversation(r) {
     // interview_date is correctly resolved.
     scheduled: r.interview_date != null,
     interviewDate: r.interview_date || null,
+    // What the candidate told the bot in this same chat - for the chat
+    // screen's details panel.
+    applicationCompleted: !!r.application_completed,
+    position: data.jobTitle || null,
+    email: data.email || null,
+    phone: data.phone || null,
+    city: r.completed_city || data.livingCity || null,
+    cvLink: data.cvLink || null,
   };
 }
 
@@ -107,6 +116,7 @@ function rowToConversation(r) {
 // CONVERSATION_SELECT fragment, with no risk of the two drifting apart.
 const CONVERSATION_SELECT = `
   c.contact_id, c.channel, c.office, c.stage, c.human_takeover, c.escalation_pending, c.unread, c.last_active_at, c.data,
+  c.application_completed, c.completed_city,
   (SELECT message FROM message_logs m WHERE m.phone = c.contact_id ORDER BY m.id DESC LIMIT 1) AS last_message,
   (SELECT direction FROM message_logs m WHERE m.phone = c.contact_id ORDER BY m.id DESC LIMIT 1) AS last_direction,
   (SELECT ts FROM message_logs m WHERE m.phone = c.contact_id ORDER BY m.id DESC LIMIT 1) AS last_ts,

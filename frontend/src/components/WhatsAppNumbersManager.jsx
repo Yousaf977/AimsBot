@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { apiFetch } from '../api.js';
+import { ConnectSteps, PinField, useConnectNumber } from './ConnectSteps.jsx';
 
 // Lets an admin connect any FUTURE WhatsApp number (its Phone Number ID +
 // access token from the Meta Developer account) to an existing office,
@@ -14,28 +15,21 @@ export default function WhatsAppNumbersManager({ offices, onChanged }) {
   const [accessToken, setAccessToken] = useState('');
   const [label, setLabel] = useState('');
   const [wabaId, setWabaId] = useState('');
-  const [adding, setAdding] = useState(false);
+  const [pin, setPin] = useState('');
+  const { connecting, result, connect } = useConnectNumber(selectedCity);
   const [removing, setRemoving] = useState(null);
   const [statusMsg, setStatusMsg] = useState(null);
 
   async function handleAdd() {
-    setAdding(true);
     setStatusMsg(null);
-    try {
-      await apiFetch(`/admin/offices/${selectedCity}/secondary-numbers`, {
-        method: 'POST',
-        body: JSON.stringify({ phoneNumberId, accessToken, label, wabaId }),
-      });
+    const res = await connect({ target: 'secondary', phoneNumberId, accessToken, label, wabaId, pin });
+    if (res.ok) {
       setPhoneNumberId('');
       setAccessToken('');
       setLabel('');
       setWabaId('');
-      setStatusMsg({ ok: true, text: `Connected - this number now also routes to ${selectedCity}.` });
+      setPin('');
       onChanged();
-    } catch (err) {
-      setStatusMsg({ ok: false, text: err.message });
-    } finally {
-      setAdding(false);
     }
   }
 
@@ -57,10 +51,9 @@ export default function WhatsAppNumbersManager({ offices, onChanged }) {
     <div className="card">
       <h3 style={{ marginTop: 0 }}>Connect a New Number</h3>
       <p className="muted" style={{ marginTop: 4 }}>
-        Add any additional WhatsApp number registered in the Meta Developer account by pasting its Phone Number ID
-        and access token here, and pick which existing office it should route to. No code changes needed - it works
-        immediately, for as many numbers as you add. Replies (bot and HR) always go back out via the same number the
-        candidate messaged.
+        Adds an extra WhatsApp number to an office. Copy the three details from Meta (WhatsApp &gt; API Setup) and
+        this checks them, registers the number and turns its messages on. Replies always go back out from the same
+        number the candidate messaged. To replace an office's main number, use its card under Offices.
       </p>
 
       <label>Office</label>
@@ -94,19 +87,22 @@ export default function WhatsAppNumbersManager({ offices, onChanged }) {
         placeholder="e.g. business name shown in WhatsApp Manager"
       />
 
-      <label style={{ marginTop: 12 }}>WhatsApp Business Account ID (optional)</label>
+      <label style={{ marginTop: 12 }}>WhatsApp Business Account ID</label>
       <input
         type="text"
         value={wabaId}
         onChange={(e) => setWabaId(e.target.value)}
-        placeholder="Needed later to Subscribe App to WABA (from the office card)"
+        placeholder="e.g. 1546713093368482"
       />
 
+      <PinField value={pin} onChange={setPin} />
+
       <div className="button-row">
-        <button onClick={handleAdd} disabled={adding || !selectedCity || !phoneNumberId || !accessToken}>
-          {adding ? 'Connecting…' : 'Connect Number'}
+        <button onClick={handleAdd} disabled={connecting || !selectedCity || !phoneNumberId || !accessToken || !wabaId}>
+          {connecting ? 'Connecting with Meta…' : 'Connect Number'}
         </button>
       </div>
+      <ConnectSteps result={result} />
       {statusMsg && (
         <p className={`status-line ${statusMsg.ok ? 'success' : 'error'}`}>{statusMsg.text}</p>
       )}
