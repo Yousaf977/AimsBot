@@ -2,7 +2,7 @@ const Database = require('better-sqlite3');
 
 const DB_PATH = 'C:\\Users\\Operations\\Downloads\\TimeNet 1.db';
 const INGEST_URL = 'http://127.0.0.1:3000/api/tardy-sync/ingest';
-const SYNC_KEY = 'c96bd8f9ab6072e0d096b0f22b50b5ab72d9d087150defd4'; // Islamabad's real key
+const SYNC_KEY = process.env.TARDY_SYNC_KEY; // never write the real key here
 const OFFICE = 'Islamabad';
 const MONTH_PREFIX = '2026-08';
 
@@ -11,7 +11,7 @@ const MONTH_PREFIX = '2026-08';
 // Everyone else active gets the 3:00 PM agent shift. "Left" (ex-employees)
 // is excluded entirely.
 const MANAGEMENT_DEPARTMENTS = new Set(['IT', 'Social Media', 'QA']);
-const MANAGEMENT_EMP_PINS = new Set(['32', '225', '242', '419', '447']); // Khizar, Fidaali, Abu Bakar, Kinza Batool, Emma Umer
+const MANAGEMENT_EMP_PINS = new Set(['32', '225', '242', '419', '447']);
 
 const MANAGEMENT_START_MINUTES = 14 * 60 + 45; // 2:45 PM
 const AGENT_START_MINUTES = 15 * 60; // 3:00 PM
@@ -22,6 +22,7 @@ function timeToMinutes(hhmmss) {
 }
 
 async function main() {
+  if (!SYNC_KEY) throw new Error('Set TARDY_SYNC_KEY first');
   const db = new Database(DB_PATH, { readonly: true, fileMustExist: true });
 
   const employees = db.prepare(`
