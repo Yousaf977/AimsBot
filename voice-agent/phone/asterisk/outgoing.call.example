@@ -1,0 +1,22 @@
+; Asterisk call file - TEMPLATE (place_call.py writes files like this for you).
+;
+; To use it by hand: replace NUMBER and the UUID, save it as e.g. test.call, then in Ubuntu:
+;   sudo cp test.call /var/spool/asterisk/tmp/  &&  sudo chown asterisk:asterisk /var/spool/asterisk/tmp/test.call
+;   sudo mv /var/spool/asterisk/tmp/test.call /var/spool/asterisk/outgoing/
+; (Always move, never write directly into outgoing/: Asterisk could read a half-written file.)
+; Remove these comment lines or keep them - Asterisk ignores lines starting with ";".
+;
+; NUMBER must be your own test number (digits only), e.g. 03001234567.
+Channel: Local/NUMBER@ai-outbound
+MaxRetries: 0
+RetryTime: 300
+; How long to wait for an answer. Must be longer than DIAL_TIMEOUT (75 s) in extensions.conf.
+WaitTime: 85
+Context: ai-outbound
+Extension: agent
+Priority: 1
+; A new random UUID for every call (Linux: cat /proc/sys/kernel/random/uuid).
+Setvar: __CALL_UUID=11111111-2222-4333-8444-555555555555
+; Optional. Only used if the same UUID is also in data/phone_calls.json (place_call.py does this).
+Setvar: __CANDIDATE_ID=1
+Archive: yes

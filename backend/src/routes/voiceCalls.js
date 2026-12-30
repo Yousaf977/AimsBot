@@ -42,6 +42,22 @@ router.get('/due', (req, res) => {
 // see prompts.py's [RESCHEDULE_TO:...] tag on the Python side), resolved
 // into a real slot by recordCallOutcome itself, never trusted as a literal
 // date here.
+router.get('/candidates/:candidateId', (req, res) => {
+  const candidate = voiceCalls.getCandidate(req.params.candidateId);
+  if (!candidate) return res.status(404).json({ error: 'Lead not found.' });
+  res.json({ candidate });
+});
+
+router.get('/slots', (req, res) => {
+  const { city, role, days } = req.query;
+  if (!city) return res.status(400).json({ error: 'city is required.' });
+  try {
+    res.json(voiceCalls.getOpenInterviewDays(String(city), { role: role ? String(role) : undefined, days }));
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
 router.post('/:candidateId/outcome', async (req, res) => {
   const { outcome, notes, requestedDateTime } = req.body || {};
   if (!outcome) {

@@ -1,0 +1,20 @@
+# Secrets
+.env
+
+# The HR person's voice recording and everything made from it: private, never in git
+voices/
+
+# Call transcripts and bookings contain candidate data
+logs/
+data/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# Private numbers, caller questions, and generated scripts that contain a real key
+whatsapp/test_callers.txt
+open_questions.md
+kaggle_*/*/script.py
+colab/HR_voice_clone.ipynb

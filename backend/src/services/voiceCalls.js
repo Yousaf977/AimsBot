@@ -24,7 +24,9 @@
 const { db, getConfig, setConfig } = require('../db');
 const crypto = require('crypto');
 const leadsService = require('./leads');
-const { nextInterviewDate, nextInterviewDayAfter, resolveRequestedWeekday, parseRequestedTime } = require('../utils/dates');
+const { nextInterviewDate, nextInterviewDayAfter, formatInterviewDate, resolveRequestedWeekday, parseRequestedTime } = require('../utils/dates');
+const { getKnowledge } = require('./companyInfo');
+const { roleTerms } = require('../knowledge/companyKnowledge');
 
 db.exec(`
 CREATE TABLE IF NOT EXISTS voice_call_state (
@@ -251,6 +253,45 @@ function rowToCandidate(row) {
   };
 }
 
+// One candidate, for the voice agent to greet by name and know their city,
+// role and current interview (if any) before it speaks. Read-only.
+function getCandidate(candidateId) {
+  const row = db.prepare('SELECT * FROM leads WHERE id = ?').get(candidateId);
+  if (!row) return null;
+  const hasInterview = row.interview_date != null;
+  return {
+    ...rowToCandidate(row),
+    city: row.living_city || row.source_office || null,
+    interview_date: hasInterview ? rowToCandidate(row).interview_date : null,
+    interview_time: hasInterview ? rowToCandidate(row).interview_time : null,
+  };
+}
+
+function localYmd(date) {
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+}
+
+// The next interview days an office still has room on (same open-day rules
+// and 80/day cap that booking uses), plus the office's walk-in window, so
+// the voice agent offers only days that recordCallOutcome would accept as-is.
+function getOpenInterviewDays(city, { role, days = 6, now = new Date() } = {}) {
+  const knowledge = getKnowledge();
+  if (!knowledge.offices?.[city]) throw new Error(`Unknown office: ${city}`);
+  const interviewWindow = roleTerms(knowledge, city, role ? { title: role } : null).interviewWindow || '';
+  const wanted = Math.min(Math.max(Number(days) || 6, 1), 14);
+  const open = [];
+  let date = nextInterviewDate(now);
+  for (let i = 0; open.length < wanted && i < 60; i++) {
+    const booked = leadsService.countInterviewsOnDate(city, date.getTime());
+    if (booked < MAX_INTERVIEWS_PER_OFFICE_PER_DAY) {
+      open.push({ date: localYmd(date), label: formatInterviewDate(date), remaining: MAX_INTERVIEWS_PER_OFFICE_PER_DAY - booked });
+    }
+    date = nextInterviewDayAfter(date);
+  }
+  return { city, interviewWindow, days: open };
+}
+
 const VALID_CALL_OUTCOMES = ['CONFIRMED', 'RESCHEDULE_REQUESTED', 'RESCHEDULE_CALLBACK', 'NOT_INTERESTED', 'FOLLOWUP_NEEDED', 'NOT_RESPONDING'];
 
 // Records what one call attempt resulted in, and schedules (or clears) the
@@ -355,6 +396,8 @@ module.exports = {
   computeNextRetryAt,
   getDueCandidates,
   recordCallOutcome,
+  getCandidate,
+  getOpenInterviewDays,
   VALID_CALL_OUTCOMES,
   getOrCreateVoiceAgentApiKey,
   regenerateVoiceAgentApiKey,

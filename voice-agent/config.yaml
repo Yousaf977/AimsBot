@@ -1,0 +1,124 @@
+# HR voice assistant settings. Secrets (API keys) go in .env, never here.
+
+company:
+  name: "AIMS Technologies"
+  assistant_name: "AIMS HR Assistant"
+  faq_file: "company_faq.md"
+
+language:
+  # reply: "en"    -> the agent ALWAYS answers in English (in the HR person's voice), but understands
+  #                   candidates who speak Urdu, Roman Urdu, Hindi or a mix.
+  # reply: "match" -> the agent answers in the candidate's language (Urdu / Hindi / English).
+  reply: "en"
+  greeting: "ur"            # language of the first greeting, only used when reply is "match"
+
+stt:
+  provider: "groq"          # groq (Whisper large-v3, free tier)
+  model: "whisper-large-v3"
+  models: ["whisper-large-v3", "whisper-large-v3-turbo"]   # tried in order; each has its own free daily quota, then Gemini
+  # Language Whisper listens for. "ur" = Urdu script output (Hindi speech also comes out in Urdu script).
+  # Never leave this empty: Pipecat then sends "en" and Whisper translates Urdu into English.
+  language: "ur"
+  # Words Whisper should expect, written in Urdu script so it does not drift into English.
+  hint: "جی، السلام علیکم۔ انٹرویو، سیلری، ٹائمنگ، Saturday، Sunday، Monday، Tuesday، Wednesday، Thursday، Friday، December، January، PM، AIMS Technologies، Faisalabad، Lahore، Islamabad، Business Sales Executive۔"
+
+llm:
+  # Groq Qwen answers in ~0.6-0.8 s, Gemini in ~1.2-4 s (measured 2026-12-23), so Groq is the main brain.
+  provider: "groq"          # groq | gemini
+  backup_provider: "gemini" # used automatically if the main LLM is busy or down; "" to switch off
+  # Tried in order; on an error or a used-up free quota the call moves to the next one.
+  # Each Groq model has its own free daily quota (~100 requests), so several models = more calls.
+  chain: ["groq:qwen/qwen3.8-27b", "groq:openai/gpt-oss-120b", "groq:openai/gpt-oss-20b", "gemini"]
+  groq_model: "qwen/qwen3.8-27b"
+  groq_reasoning: "none"    # none = no thinking step (fastest)
+  gemini_model: "gemini-3.5-flash-lite"
+  temperature: 0.3
+  max_tokens: 160
+
+tts:
+  mode: "free_voice"            # free_voice | cloned  (cloned needs the Colab notebook running, see colab/)
+  cloned:
+    # The HR person's voice: GPT-SoVITS (v2ProPlus) trained on her recording, on a free Colab GPU.
+    # Address and key go in .env (CLONE_TTS_URL, CLONE_TTS_KEY). English only, matches language.reply: "en".
+    language: "English"
+    opts:                   # sent to the voice server; lower randomness = clearer words (tested 2026-12-24)
+      temperature: 0.6
+      top_k: 5
+      # 2026-12-28 measured on 4 lines: splitting at every comma (cut5) gave 12 long pauses and 4 "um/uh";
+      # one piece per sentence (cut0) + top_p 0.8 + short gaps gave 2 pauses and 0 fillers.
+      top_p: 0.8
+      text_split_method: "cut0"
+      fragment_interval: 0.1
+    timeout_secs: 4.0       # no audio within this time -> that sentence uses the free voice
+    # How the cloned voice should SAY a word (written word: spoken form). Numbers, times and dates
+    # are converted automatically (agent/speakable.py). Add any word it says wrongly here.
+    pronounce:
+      # City names stay as written: the voice server speaks them with a clip of the HR person saying them.
+      Regent Mall: "Regent Mall"
+      AIMS: "Aims"
+  free_voice:
+    provider: "edge"        # edge (Microsoft neural voices, no key)
+    voices:                 # first voice is used; the next one if it is slow or refused
+      ur: ["ur-PK-UzmaNeural", "ur-IN-GulNeural"]   # Uzma = Pakistani; works again since 2026-12-29
+      hi: ["hi-IN-SwaraNeural"]
+      en: ["en-IN-NeerjaExpressiveNeural", "en-IN-NeerjaNeural"]   # chosen by ear 2026-12-29; the second is the same speaker
+    rate: "+8%"
+    rates: {en: "+15%"}       # speed for one language; the others use "rate"
+  backup: "gemini"          # if every Edge voice fails: Gemini TTS (~3 s, but the free tier allows only a few lines a minute). "" to switch off
+  gemini_model: "gemini-3.8-flash-lite-tts"
+
+vad:
+  # The candidate's turn ends after stop_secs + end_of_turn_secs of silence (0.8 s). 0.3 was too short: sentences got cut into pieces.
+  # Raise end_of_turn_secs if the agent cuts candidates off when they pause to think.
+  stop_secs: 0.3
+  end_of_turn_secs: 0.5
+  # How easily speech is noticed. Lower = softer voices count (Pipecat default 0.7 / 0.6 made callers shout).
+  # Raise them if background noise starts interrupting the agent.
+  confidence: 0.5
+  min_volume: 0.3
+  # Hang up politely after this many seconds with no speech at all.
+  idle_timeout_secs: 25
+
+call:
+  # Test calls only (web demo): save each caller clip + its transcript for the STT benchmark.
+  # Saved OUTSIDE the project and outside git. Teammates who test are told. Set false before real candidate calls.
+  record_caller_audio: true
+  # The whole call as one mp3 (caller left, agent right) in <caller_audio_dir>/calls. Real candidates must be told.
+  record_calls: true
+  caller_audio_dir: "../private_audio"
+  # Short words said straight after the candidate stops, while the real answer is prepared, so the
+  # agent never sounds silent. They are pre-made, so they play at once. Empty list = off.
+  fillers: ["Okay.", "Alright."]
+  filler_delay_secs: 1.5    # only when the answer has not started this long after the caller's turn
+  filler_every_turns: 4     # at most one filler in this many caller turns
+  max_minutes: 9            # Twilio trial calls are cut at 10 minutes
+  # Where bookings go. "crm" uses the AIMSBOT CRM voice API; "json" writes data/bookings.json.
+  booking_backend: "crm"
+  crm_base_url: "http://localhost:3111"   # demo CRM (synthetic data); live CRM only when you are sure
+  # Web demo: which CRM lead the agent "calls". Leave blank to use the demo candidate below.
+  candidate_id: "1"
+  whatsapp_candidate_id: "3"   # calls to the Islamabad number: the demo lead of the Islamabad office
+  demo_candidate:
+    name: "Ali Raza"
+    phone: "+923000000000"
+    city: "Faisalabad"
+    role: "Business Sales Executive"
+
+phone:
+  # Phase 3: real phone calls through Asterisk (in WSL) and an Android phone used as a SIM gateway.
+  # Step-by-step guide: docs/PHONE_SETUP.md
+  audiosocket_host: "0.0.0.0"   # where phone/audiosocket_server.py listens; "127.0.0.1" if Asterisk runs on this PC (WSL mirrored mode)
+  audiosocket_port: 9092        # must match AGENT_PORT in phone/asterisk/extensions.conf
+  max_calls: 1                  # the Android gateway can carry only one call at a time
+  # place_call.py calls ONLY these numbers. Put your own test number here, e.g. "03001234567".
+  # Keep this list short: a personal SIM used for automated calls can get blocked (see PHONE_SETUP.md).
+  allowed_numbers: ["03XXXXXXXXX"]
+  calls_file: "data/phone_calls.json"   # place_call.py writes call UUID -> candidate id here; the server reads it
+  dial_timeout_secs: 75         # how long Asterisk lets the phone ring before giving up
+  wsl_distro: "Ubuntu"          # WSL distribution that runs Asterisk
+  asterisk_spool: "/var/spool/asterisk"
+  end_silence_secs: 1           # short silence after the goodbye so the last word is not cut off
+  write_timeout_secs: 5
+
+logging:
+  transcripts_dir: "logs/transcripts"

@@ -368,3 +368,50 @@ test('POST /:candidateId/outcome returns 404 for a nonexistent lead', async () =
   });
   assert.equal(res.status, 404);
 });
+
+// --- Candidate lookup + open interview days (used by the Pipecat HR voice agent) ---
+
+test('getCandidate returns name, city, role and the current interview, and null fields when none is booked', () => {
+  const booked = insertLead({ name: 'Lookup Booked', interviewDate: new Date(2027, 2, 4, 18, 0).getTime() });
+  const c = voiceCalls.getCandidate(booked);
+  assert.equal(c.name, 'Lookup Booked');
+  assert.equal(c.city, 'Faisalabad');
+  assert.equal(c.role, 'Business Sales Executive');
+  assert.match(c.interview_date, /Thursday, March 4/);
+  assert.equal(c.interview_time, '6:00 PM');
+
+  const unbooked = insertLead({ name: 'Lookup Unbooked' });
+  db.prepare('UPDATE leads SET interview_date = NULL WHERE id = ?').run(unbooked);
+  const u = voiceCalls.getCandidate(unbooked);
+  assert.equal(u.interview_date, null);
+  assert.equal(u.interview_time, null);
+
+  assert.equal(voiceCalls.getCandidate(999999), null);
+});
+
+test('getOpenInterviewDays skips Sunday, the first Saturday and a full day, and returns the office walk-in window', () => {
+  for (let i = 0; i < 80; i++) insertLead({ interviewDate: new Date(2027, 2, 5, 17, 0).getTime() });
+  const result = voiceCalls.getOpenInterviewDays('Faisalabad', { days: 3, now: new Date(2027, 2, 4, 10, 0) });
+  assert.deepEqual(result.days.map((d) => d.date), ['2027-03-04', '2027-03-08', '2027-03-09']);
+  assert.ok(result.days[0].remaining <= 80 && result.days[0].remaining > 0);
+  assert.match(result.days[1].label, /Monday, March 8/);
+  assert.ok(result.interviewWindow.length > 0);
+  assert.throws(() => voiceCalls.getOpenInterviewDays('Atlantis'), /Unknown office/);
+});
+
+test('GET /candidates/:id and GET /slots need the key, 404 an unknown lead and 400 a missing city', async () => {
+  const id = insertLead({ name: 'Route Lookup' });
+  assert.equal((await fetch(`${baseUrl}/api/voice-calls/candidates/${id}`)).status, 401);
+  const ok = await fetch(`${baseUrl}/api/voice-calls/candidates/${id}`, { headers: { 'X-Voice-Agent-Key': realKey() } });
+  assert.equal(ok.status, 200);
+  assert.equal((await ok.json()).candidate.name, 'Route Lookup');
+  const missing = await fetch(`${baseUrl}/api/voice-calls/candidates/999999`, { headers: { 'X-Voice-Agent-Key': realKey() } });
+  assert.equal(missing.status, 404);
+
+  assert.equal((await fetch(`${baseUrl}/api/voice-calls/slots?city=Faisalabad`)).status, 401);
+  const noCity = await fetch(`${baseUrl}/api/voice-calls/slots`, { headers: { 'X-Voice-Agent-Key': realKey() } });
+  assert.equal(noCity.status, 400);
+  const slots = await fetch(`${baseUrl}/api/voice-calls/slots?city=Faisalabad&days=2`, { headers: { 'X-Voice-Agent-Key': realKey() } });
+  assert.equal(slots.status, 200);
+  assert.equal((await slots.json()).days.length, 2);
+});
